@@ -1,0 +1,45 @@
+# torjane 2: collision16.tj - a birthday attack on a deliberately tiny hash.
+#
+# We take FNV-1a (a fast 32-bit hash, NOT a cryptographic one), fold it
+# down to 16 bits, and hash the numbers 0, 1, 2, ... until two different
+# inputs give the same 16-bit value.  The birthday paradox says this takes
+# about sqrt(pi/2 * 2^16) = ~320 tries on average, not 2^16 = 65,536.
+# (Folding matters: FNV's low 16 bits alone are poorly mixed for counters
+# like these and need ~32,000 tries - a nice lesson in hash quality.)
+# The same idea, scaled up, is why a 128-bit hash only gives 64-bit
+# collision resistance.  (Milestone M4 grows this into a full "collision lab".)
+#
+# Try:  python -m minicomp run   examples/collision16.tj
+#       python -m minicomp bench examples/collision16.tj
+
+# FNV-1a over the 4 little-endian bytes of x.
+function fnv1a32(x: u32) -> u32
+    h: u32 = 0x811c9dc5                # FNV offset basis
+    i = 0
+    loop(while i < 4)
+        byte = (x >> ((8 * i) as u32)) & 0xff
+        h = (h ^ byte) * 0x01000193    # FNV prime; the multiply wraps mod 2^32
+        i = i + 1
+
+    return h
+
+
+# seen[t] = 1 + the first input whose truncated hash is t  (0 = empty slot)
+seen = [0 as u32; 65536]
+x: u32 = 0
+found = false
+loop(while not found)
+    h = fnv1a32(x)
+    tag = ((h ^ (h >> 16)) & 0xffff) as int        # fold 32 bits down to 16
+    if seen[tag] != 0
+        other = seen[tag] - 1
+        print("collision after " + str(x + 1) + " hashes:")
+        print("  fnv1a32(" + str(other) + ") = " + hex(fnv1a32(other)))
+        print("  fnv1a32(" + str(x) + ") = " + hex(h))
+        print("  both fold to the 16-bit tag " + hex(tag as u32))
+        found = true
+    else
+        seen[tag] = x + 1
+
+    x = x + 1
+

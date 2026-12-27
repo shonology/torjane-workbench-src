@@ -1,0 +1,4 @@
+// syntax_error.tj - parser errors, with recovery so both are reported
+let x = 10
+let y = (x + 2;
+print(x + y);

@@ -1,0 +1,227 @@
+# torjane 2
+# Lab 2.1 - Learning With Errors (LWE) by hand, in dimension 8
+#
+#   python -m minicomp run        examples/labs/2_1_lwe.tj
+#   python -m minicomp test       examples/labs/2_1_lwe.tj
+#   python -m minicomp experiment examples/labs/2_1_lwe.tj
+#
+# THE STORY
+#   ML-KEM (Kyber) and ML-DSA (Dilithium) rest on one problem: given many
+#   equations   b = <a, s> + e  (mod q)   with a known random vector a, a
+#   secret s and a small unknown "error" e, find s.
+#     * Without the errors it is school algebra: Gaussian elimination.
+#     * With them, elimination fails: each step mixes and grows the errors.
+#     * In a TINY dimension we can still try every small secret (3^8 = 6561).
+#       In Kyber the dimension is 512 to 1024, and 3^512 is far out of reach.
+#   The last part encrypts one bit with LWE (Regev, 2005), the idea behind Kyber.
+#
+# Parameters here: q = 97, dimension N = 8, 24 samples, s and e in {-1, 0, 1}.
+# The random generator is xorshift: fine for a lab, NEVER for real keys.
+
+# ---- randomness -----------------------------------------------------------
+function next_random(state: [u64; 1]) -> u64
+    x = state[0]
+    x = x xor (x << 13)
+    x = x xor (x >> 7)
+    x = x xor (x << 17)
+    state[0] = x
+    return x
+
+function small(state: [u64; 1]) -> mod 97              # -1, 0 or 1
+    return (((next_random(state) % 3) as int) - 1) as mod 97
+
+# ---- making samples:  A is 24 rows of 8, stored row by row ------------------
+function make_samples(state: [u64; 1], s: [mod 97; 8], with_errors: bool,
+                      a: [mod 97; 192], b: [mod 97; 24])
+    loop(row in 0 ..< 24)
+        total: mod 97 = 0
+        loop(j in 0 ..< 8)
+            a[8 * row + j] = ((next_random(state) % 97) as int) as mod 97
+            total = total + a[8 * row + j] * s[j]
+        if with_errors
+            total = total + small(state)
+        b[row] = total
+
+# ---- attack 1: Gaussian elimination (works only without errors) --------------
+# Solves A s = b using the first rows that give independent pivots.
+# Returns false if no full set of pivots was found.
+function gauss_solve(a_in: [mod 97; 192], b_in: [mod 97; 24], s: [mod 97; 8]) -> bool
+    a = a_in                                       # work on copies
+    b = b_in
+    used = [false; 24]
+    pivot_row = [0; 8]
+    loop(col in 0 ..< 8)
+        found = -1
+        loop(row in 0 ..< 24)
+            if found < 0 and not used[row] and a[8 * row + col] is not 0
+                found = row
+        if found < 0
+            return false
+        used[found] = true
+        pivot_row[col] = found
+        scale = inv(a[8 * found + col])            # make the pivot 1
+        loop(j in 0 ..< 8)
+            a[8 * found + j] = a[8 * found + j] * scale
+        b[found] = b[found] * scale
+        loop(row in 0 ..< 24)                      # clear this column in all other rows
+            if row is not found
+                f = a[8 * row + col]
+                loop(j in 0 ..< 8)
+                    a[8 * row + j] = a[8 * row + j] - f * a[8 * found + j]
+                b[row] = b[row] - f * b[found]
+    loop(col in 0 ..< 8)
+        s[col] = b[pivot_row[col]]
+    return true
+
+# ---- attack 2: try every small secret (only possible in tiny dimensions) -------
+# A guess is right when every residual b - <a, guess> is -1, 0 or 1.
+# Most wrong guesses fail on the first row, so this is quick.
+function residual_small(a: [mod 97; 192], b: [mod 97; 24], guess: [mod 97; 8], row: int) -> bool
+    requires 0 <= row and row < 24
+    t = b[row]
+    loop(j in 0 ..< 8)
+        t = t - a[8 * row + j] * guess[j]
+    return t is 0 or t is 1 or t is 96
+
+function brute_force(a: [mod 97; 192], b: [mod 97; 24], dims: int, found: [mod 97; 8]) -> int
+    requires 1 <= dims and dims <= 8
+    guess = [0 as mod 97; 8]
+    total = 1
+    loop(dims times)
+        total = total * 3
+    loop(code in 0 ..< total)                      # code in base 3 = one guess
+        c = code
+        loop(j in 0 ..< dims)
+            guess[j] = ((c % 3) - 1) as mod 97
+            c = c / 3
+        ok = true
+        row = 0
+        loop(while ok and row < 24)
+            ok = residual_small(a, b, guess, row)
+            row = row + 1
+        if ok
+            loop(j in 0 ..< 8)
+                found[j] = guess[j]
+            return code + 1                        # how many guesses it took
+    return -1
+
+# ---- Regev encryption of one bit ----------------------------------------------
+# Add up a random half of the samples; put the bit on top as q/2 = 48.
+function encrypt_bit(state: [u64; 1], a: [mod 97; 192], b: [mod 97; 24], bit: int,
+                     u: [mod 97; 8]) -> mod 97
+    requires bit == 0 or bit == 1
+    v: mod 97 = (48 * bit) as mod 97
+    loop(j in 0 ..< 8)
+        u[j] = 0
+    loop(row in 0 ..< 24)
+        if next_random(state).bit[5] is 1
+            loop(j in 0 ..< 8)
+                u[j] = u[j] + a[8 * row + j]
+            v = v + b[row]
+    return v
+
+# v - <u, s> = (sum of the chosen errors) + 48*bit.  Near 0 -> 0, near 48 -> 1.
+function decrypt_bit(s: [mod 97; 8], u: [mod 97; 8], v: mod 97) -> int
+    t = v
+    loop(j in 0 ..< 8)
+        t = t - u[j] * s[j]
+    x = t as int                                   # 0 .. 96
+    if x > 24 and x < 73
+        return 1
+    return 0
+
+function same(x: [mod 97; 8], y: [mod 97; 8]) -> bool
+    loop(j in 0 ..< 8)
+        if x[j] is not y[j]
+            return false
+    return true
+
+function show(s: [mod 97; 8]) -> string
+    out = ""
+    loop(j in 0 ..< 8)
+        v = s[j] as int
+        if v > 48
+            v = v - 97                              # print 96 as -1
+        out = out + str(v) + " "
+    return out
+
+# ---- main -------------------------------------------------------------------
+rng = [0x9e3779b97f4a7c15 as u64; 1]
+s: [mod 97; 8] = [1, 0, 96, 1, 1, 0, 96, 0]          # 96 = -1
+a = [0 as mod 97; 192]
+b = [0 as mod 97; 24]
+found = [0 as mod 97; 8]
+print "the secret s:               " + show(s)
+
+make_samples(rng, s, false, a, b)
+solved = gauss_solve(a, b, found)
+print "no errors,   elimination:   " + show(found) + "  right: " + str(same(found, s))
+
+make_samples(rng, s, true, a, b)
+solved = solved and gauss_solve(a, b, found)
+print "with errors, elimination:   " + show(found) + "  right: " + str(same(found, s))
+
+tries = brute_force(a, b, 8, found)
+print "with errors, try all 6561:  " + show(found) + "  right: " + str(same(found, s)) + "  (" + str(tries) + " guesses)"
+
+u = [0 as mod 97; 8]
+wrong = 0
+loop(i in 0 ..< 100)
+    bit = i % 2
+    v = encrypt_bit(rng, a, b, bit, u)
+    if decrypt_bit(s, u, v) is not bit
+        wrong = wrong + 1
+print "Regev encryption: 100 bits sent, " + str(wrong) + " decrypted wrongly"
+
+# ---- tests ------------------------------------------------------------------
+test "elimination finds s when there are no errors"
+    rng = [12345 as u64; 1]
+    s: [mod 97; 8] = [96, 1, 0, 0, 1, 96, 1, 1]
+    a = [0 as mod 97; 192]
+    b = [0 as mod 97; 24]
+    found = [0 as mod 97; 8]
+    make_samples(rng, s, false, a, b)
+    expect gauss_solve(a, b, found)
+    expect same(found, s)
+
+test "elimination fails with errors, but brute force still works in dimension 8"
+    rng = [999 as u64; 1]
+    s: [mod 97; 8] = [96, 1, 0, 0, 1, 96, 1, 1]
+    a = [0 as mod 97; 192]
+    b = [0 as mod 97; 24]
+    found = [0 as mod 97; 8]
+    make_samples(rng, s, true, a, b)
+    expect gauss_solve(a, b, found)                # it gives an answer ...
+    expect not same(found, s)                      # ... but the wrong one
+    expect brute_force(a, b, 8, found) > 0
+    expect same(found, s)
+
+test "Regev decryption is right for both bit values"
+    rng = [7 as u64; 1]
+    s: [mod 97; 8] = [1, 1, 0, 96, 0, 1, 96, 0]
+    a = [0 as mod 97; 192]
+    b = [0 as mod 97; 24]
+    u = [0 as mod 97; 8]
+    make_samples(rng, s, true, a, b)
+    ok = 0
+    loop(i in 0 ..< 40)
+        v = encrypt_bit(rng, a, b, i % 2, u)
+        if decrypt_bit(s, u, v) is i % 2
+            ok = ok + 1
+    expect ok >= 38
+
+# ---- experiment ---------------------------------------------------------------
+experiment "brute force: guesses needed as the dimension grows (x3 per step)"
+    rng = [2024 as u64; 1]
+    space = 3
+    loop(dims from 2 to 8)
+        space = space * 3
+        s = [0 as mod 97; 8]
+        loop(j in 0 ..< dims)
+            s[j] = ((j % 3) - 1) as mod 97
+        a = [0 as mod 97; 192]
+        b = [0 as mod 97; 24]
+        found = [0 as mod 97; 8]
+        make_samples(rng, s, true, a, b)
+        plot "guesses until found", dims, brute_force(a, b, dims, found)
+        plot "all possible secrets", dims, space

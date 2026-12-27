@@ -1,0 +1,74 @@
+// security_issues.tj - compiles and runs, but the static analyzer flags
+// risky patterns.  Try:  python -m minicomp check examples/security_issues.tj --ai
+
+fn ratio(total: int, parts: int) -> int {
+    return total / parts;                 // SEC001: 'parts' never checked for zero
+}
+
+fn safe_ratio(total: int, parts: int) -> int {
+    if parts == 0 {
+        return 0;                         // guard: no warning below
+    }
+    return total / parts;
+}
+
+fn countdown(n: int) -> int {
+    return countdown(n - 1);              // SEC003: no base case
+}
+
+fn log_value(v: int) -> int {
+    print(v);
+    return v;
+    print("never printed");               // SEC005: dead code
+}
+
+let big = 9000000000000000000 * 10;       // SEC004: overflows 64-bit int
+let i = 0;
+let limit = 3;
+if limit > 5 and false {                  // SEC006: always false
+    print("unreachable");
+}
+log_value(7);                             // SEC008: return value ignored
+{
+    let i = 99;                           // SEC007: shadows the outer 'i'
+    print(i);
+}
+print(safe_ratio(10, 0) + ratio(10, 2));
+while i < limit {                         // SEC002: neither i nor limit changes
+    print(big);
+}
+
+// ---- M1: bit-level and array bugs (common in hand-written crypto code) ----
+fn checksum(data: [u8; 4]) -> u32 {
+    let sum: u32 = 0;
+    let i = 0;
+    while i <= len(data) {                // SEC012: off-by-one, reads data[4]
+        sum = rotl(sum, 5) ^ (data[i] as u32);
+        i = i + 1;
+    }
+    return sum;
+}
+// SEC013: the caller picks n, and nothing compares it with the size of 'buf'.
+// Fix:  fn fill(buf: [u8; 4], n: int) requires n <= 4 { ... }
+fn fill(buf: [u8; 4], n: int) {
+    let i = 0;
+    while i < n {
+        buf[i] = 0xff;
+        i = i + 1;
+    }
+}
+// SEC014-SEC016 (CWE-208): timing depends on a value marked 'secret'.
+// Fix: no branch, index or division on secrets (see kyberslash_lab.tj).
+fn leaky(secret k: u32, table: [u8; 4]) -> u32 {
+    if k == 7 { return 0; }                // SEC014: branch on a secret
+    let x = table[(k & 3) as int];         // SEC015: secret index
+    return k / 3329;                       // SEC016: secret division
+}
+let key = [1 as u8, 2, 3, 4];
+fill(key, 2);
+print(leaky(5, key));
+let word: u32 = 0xdeadbeef;
+print(word << 32);                        // SEC009: shift >= 32 (UB in C)
+print(key[4]);                            // SEC011: index out of bounds
+print(256 as u8);                         // SEC010: 256 does not fit in a u8
+print(checksum(key));

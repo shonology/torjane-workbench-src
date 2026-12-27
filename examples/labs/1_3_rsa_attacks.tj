@@ -1,0 +1,174 @@
+# torjane 2
+# Lab 1.3 - Four ways textbook RSA breaks without factoring the hard way
+#
+#   python -m minicomp run  examples/labs/1_3_rsa_attacks.tj
+#   python -m minicomp test examples/labs/1_3_rsa_attacks.tj
+#
+# THE STORY
+#   RSA is safe when it is used with care.  Each part below breaks one careless
+#   use, with 256-bit numbers (real keys are 2048+ bits; the maths is the same).
+#     A. small e and no padding:  m^3 < n, so the cube root gives m back
+#     B. the same message to 3 people with e = 3 (Hastad's broadcast attack)
+#     C. two keys that share a prime: gcd(n1, n2) = p
+#        (2012, "Mining your Ps and Qs": 0.5% of TLS hosts had such keys,
+#         from devices with too little randomness at first boot)
+#     D. a small private exponent d (Wiener, 1990): continued fractions of e/n
+#
+# THE FIX
+#   Random padding (RSA-OAEP for encryption, RSA-PSS for signatures),
+#   e = 65537, a good random generator for primes, and never a small d.
+#
+# 'big' numbers run on the VM only (not 'native').  Division rounds toward 0.
+
+# ---- helpers --------------------------------------------------------------
+# Floor of the cube root (Newton's method on integers).
+function icbrt(n: big) -> big
+    requires n >= 0
+    if n < 2
+        return n
+    x = (1 as big) * 2
+    loop(while x * x * x <= n)                      # find a start above the root
+        x = x * 2
+    loop(while true)
+        sq = x * x
+        if sq == 0                                  # never true (x >= 2), but it proves
+            return 0                                # to the checker there is no / 0
+        y = (2 * x + n / sq) / 3
+        if y >= x
+            stop
+        x = y
+    loop(while x * x * x > n)                       # make sure it is the floor
+        x = x - 1
+    return x
+
+# Turn text (up to 31 bytes) into a number, and back.
+function text_to_big(t: bytes[32], len: int) -> big
+    requires 0 <= len and len <= 32
+    m: big = 0
+    loop(i in 0 ..< len)
+        m = m * 256 + ((t[i] as int) as big)
+    return m
+
+function big_to_text(m: big) -> string
+    digits = [0 as u8; 32]
+    count = 0
+    loop(while m > 0 and count < 32)
+        digits[count] = ((m % 256) as int) as u8
+        m = m / 256
+        count = count + 1
+    s = ""
+    loop(i in 0 ..< count)
+        s = s + ascii(digits[count - 1 - i])
+    return s
+
+# ---- A + B: e = 3 ------------------------------------------------------------
+# Chinese remainder theorem for three pairwise coprime moduli.
+function crt3(c1: big, n1: big, c2: big, n2: big, c3: big, n3: big) -> big
+    requires n1 > 0 and n2 > 0 and n3 > 0
+    total = n1 * n2 * n3
+    x: big = 0
+    m1 = total / n1
+    m2 = total / n2
+    m3 = total / n3
+    if total == 0
+        return 0
+    x = c1 * m1 * invmod(m1 % n1, n1) + c2 * m2 * invmod(m2 % n2, n2) + c3 * m3 * invmod(m3 % n3, n3)
+    return x % total
+
+# ---- D: Wiener's attack ----------------------------------------------------
+# Walk the continued fraction of e/n.  For each fraction k/d, test whether
+# d is the private key: then phi = (e*d - 1)/k, and p, q are the roots of
+# x^2 - (n - phi + 1) x + n = 0.  Returns d, or 0.
+function wiener(e: big, n: big) -> big
+    requires e > 0 and n > 0
+    a = e
+    b = n
+    h_prev: big = 0                                 # convergents h/k (k = guess of d)
+    h: big = 1
+    k_prev: big = 1
+    k: big = 0
+    loop(200 times)
+        if b == 0                                   # the fraction has ended
+            return 0
+        q = a / b
+        r = a % b
+        h_next = q * h + h_prev
+        k_next = q * k + k_prev
+        h_prev = h
+        h = h_next
+        k_prev = k
+        k = k_next
+        a = b
+        b = r
+        # here h/k is the next convergent of e/n: h plays "k", k plays "d"
+        if h > 0 and (e * k - 1) % h == 0
+            phi = (e * k - 1) / h
+            s = n - phi + 1                         # = p + q
+            disc = s * s - 4 * n                    # = (p - q)^2
+            if disc >= 0
+                root = isqrt(disc)
+                if root * root == disc
+                    return k
+    return 0
+
+# ---- main --------------------------------------------------------------------
+print "A. small e, no padding"
+n1: big = 42266811351010497423354852130325117259000777682326445381230452405916195952723
+secret_msg: bytes[32] = "PIN 4711"
+m = text_to_big(secret_msg, 8)
+c = powmod(m, 3, n1)
+print "   ciphertext " + str(c)
+print "   cube root  -> \"" + big_to_text(icbrt(c)) + "\"   (m^3 < n, so mod n did nothing)"
+
+print "B. the same message to three people (e = 3, Hastad)"
+n2: big = 70743892589268025781434552282324487839275612031774457156060346649815373462537
+n3: big = 89804133120893486068004032729994528093656387405373605718363465194595582418649
+long_msg: bytes[32] = "meet at the old mill at 9pm, ok"
+m = text_to_big(long_msg, 31)                       # 248 bits: m^3 is much bigger than n
+x = crt3(powmod(m, 3, n1), n1, powmod(m, 3, n2), n2, powmod(m, 3, n3), n3)
+print "   CRT + cube root -> \"" + big_to_text(icbrt(x)) + "\""
+
+print "C. two keys share a prime"
+na: big = 49104129871369793491996835360265651099504962160490066059623440096691687378651
+nb: big = 53631220807248503158226968809283243458569099866606931730213597350198766686923
+p = gcd(na, nb)
+if p != 0                                           # gcd = 1 would mean no shared prime
+    print "   gcd = " + str(p) + "  -> both keys are factored: " + str(na % p == 0 and nb % p == 0)
+
+print "D. small private exponent (Wiener)"
+nw: big = 44599883663273913752737427446239831835480656716162863642113187216585684548487
+ew: big = 41630055259366332434701685120635726587060830569581879841587310072964087218939
+d = wiener(ew, nw)
+print "   d = " + str(d) + " (" + str(bitlen(d)) + " bits); check: " + str(powmod(powmod(12345, ew, nw), d, nw) == 12345)
+
+# ---- tests -------------------------------------------------------------------
+test "cube root is exact on cubes and the floor otherwise"
+    a: big = 123456789012345678901234567890
+    expect icbrt(a * a * a) is a
+    expect icbrt(a * a * a + 1) is a
+    expect icbrt(a * a * a - 1) is a - 1
+    expect icbrt(0) is 0 and icbrt(7) is 1 and icbrt(8) is 2
+
+test "text round trip"
+    t: bytes[32] = "hello"
+    expect big_to_text(text_to_big(t, 5)) is "hello"
+
+test "Hastad recovers a message that is too big for attack A"
+    n1: big = 42266811351010497423354852130325117259000777682326445381230452405916195952723
+    n2: big = 70743892589268025781434552282324487839275612031774457156060346649815373462537
+    n3: big = 89804133120893486068004032729994528093656387405373605718363465194595582418649
+    m: big = 98765432109876543210987654321098765432109876543210987654321
+    expect m * m * m > n1                           # so A alone fails
+    expect icbrt(powmod(m, 3, n1)) is not m
+    x = crt3(powmod(m, 3, n1), n1, powmod(m, 3, n2), n2, powmod(m, 3, n3), n3)
+    expect icbrt(x) is m
+
+test "Wiener finds the small d, and fails for a normal d"
+    nw: big = 44599883663273913752737427446239831835480656716162863642113187216585684548487
+    ew: big = 41630055259366332434701685120635726587060830569581879841587310072964087218939
+    expect wiener(ew, nw) is 936939191989039019
+    p: big = 234866777759767367696892829807235315021
+    q = nw / p
+    phi = (p - 1) * (q - 1)
+    expect wiener(65537, nw) is 0                   # e = 65537 means a big d
+    expect invmod(65537, phi) > 0

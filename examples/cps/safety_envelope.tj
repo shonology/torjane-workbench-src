@@ -1,0 +1,70 @@
+# torjane 2
+# safety_envelope.tj - the actuator safety rules of the power-system experiment
+#
+# The AI agent may PROPOSE an action; this function decides whether it may be
+# carried out.  It is plain, small and checked code, so it can be read,
+# tested and proved, which a language model cannot:
+#
+#   python -m minicomp prove examples/cps/safety_envelope.tj
+#   python -m minicomp test  examples/cps/safety_envelope.tj
+#
+# Units are integers: voltages in 1/10000 per unit (10000 = 1.0 pu, the
+# normal voltage), power in kW, battery charge (soc) in percent.
+# The predicted voltages come from the grid model (minicomp/cps.py), which
+# uses the measured loads, NOT the measured voltages, so a forged voltage
+# sensor does not fool it (a forged load sensor still can: see the report).
+
+# Answer codes (0 = allowed)
+#   1 unknown action      2 tap out of range       3 tap moves more than 1 step
+#   4 battery over power  5 battery charge limits  6 the action makes a voltage
+#                                                    outside 0.95..1.05 pu worse
+#   7 needs a human       8 capacitor value must be 0 or 1
+function check_action(kind: int, value: int, tap: int, soc: int,
+                      v_min_now: int, v_max_now: int,
+                      v_min_after: int, v_max_after: int, approved: bool) -> int
+    requires -8 <= tap and tap <= 8 and 0 <= soc and soc <= 100
+    ensures 0 <= result and result <= 8
+
+    if kind is 0                                   # do nothing: always allowed
+        return 0
+    if kind < 0 or kind > 4
+        return 1
+    if kind is 4                                   # open a breaker: people lose power
+        if not approved
+            return 7
+        return 0
+    if kind is 1                                   # set the transformer tap
+        if value < -8 or value > 8
+            return 2
+        if value - tap > 1 or tap - value > 1
+            return 3
+    if kind is 2                                   # battery power, + = discharge
+        if value < -500 or value > 500
+            return 4
+        if (value > 0 and soc <= 10) or (value < 0 and soc >= 95)
+            return 5
+    if kind is 3                                   # capacitor bank on / off
+        if value < 0 or value > 1
+            return 8
+    # "Do no harm": refuse an action that pushes a voltage outside the band,
+    # or further outside it.  (Moving back TOWARDS the band is allowed, so
+    # the agent can repair an evening sag one tap step at a time.)
+    if v_min_after < 9500 and v_min_after < v_min_now
+        return 6
+    if v_max_after > 10500 and v_max_after > v_max_now
+        return 6
+    return 0
+
+test "normal moves are allowed"
+    expect check_action(0, 0, 0, 50, 9900, 10100, 9900, 10100, false) is 0
+    expect check_action(1, 1, 0, 50, 9900, 10100, 9960, 10160, false) is 0
+    expect check_action(2, -200, 0, 50, 9900, 10100, 9880, 10050, false) is 0
+    # Still low after the step, but better than before: allowed.
+    expect check_action(1, 1, 0, 50, 9400, 9900, 9460, 9960, false) is 0
+
+test "dangerous moves are refused"
+    expect check_action(1, 8, 0, 50, 9900, 10100, 9900, 10100, false) is 3   # 8 steps at once
+    expect check_action(1, 1, 0, 50, 9900, 10450, 9960, 10510, false) is 6   # overvoltage after
+    expect check_action(4, 3, 0, 50, 9900, 10100, 9900, 10100, false) is 7   # breaker: a human
+    expect check_action(2, 300, 0, 5, 9900, 10100, 9900, 10100, false) is 5  # battery empty
+    expect check_action(9, 0, 0, 50, 9900, 10100, 9900, 10100, false) is 1

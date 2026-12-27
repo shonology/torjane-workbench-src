@@ -1,0 +1,170 @@
+# torjane 2
+# Lab 2.2 - The NTT and a toy ML-KEM (Kyber) encryption
+#
+#   python -m minicomp run        examples/labs/2_2_ntt_toy_kyber.tj
+#   python -m minicomp test       examples/labs/2_2_ntt_toy_kyber.tj
+#   python -m minicomp experiment examples/labs/2_2_ntt_toy_kyber.tj
+#
+# WHAT YOU LEARN
+#   1. Kyber computes with polynomials of 256 numbers mod q = 3329, in the ring
+#      Z_q[X]/(X^256 + 1).  'use ntt' gives the fast multiplication (FIPS 203).
+#   2. The idea of Learning With Errors (LWE): t = a*s + e is easy to make,
+#      but finding the small secret s from (a, t) is believed to be hard,
+#      even for quantum computers.  The small "error" e is what makes it hard.
+#   3. Decryption only works because the errors stay small.  The experiment
+#      makes the errors bigger and counts the wrong bits: decryption FAILURES,
+#      which real attacks try to exploit (lab 2.4).
+#
+# THIS IS A TOY: one polynomial instead of Kyber's k = 2..4, no compression of
+# the ciphertext, no hashing (no Fujisaki-Okamoto transform), and a simple
+# xorshift random generator.  Never use it to protect anything.
+
+use ntt
+
+# ---- randomness (xorshift64, NOT cryptographic) -----------------------------
+function next_random(state: [u64; 1]) -> u64
+    x = state[0]
+    x = x xor (x << 13)
+    x = x xor (x >> 7)
+    x = x xor (x << 17)
+    state[0] = x
+    return x
+
+function uniform_poly(state: [u64; 1], a: [mod 3329; 256])
+    loop(i in 0 ..< 256)
+        a[i] = ((next_random(state) % 3329) as int) as mod 3329
+
+# Centered binomial noise (as in Kyber): (sum of eta coin flips) - (eta more).
+# Values are small: between -eta and +eta, most often near 0.
+function noise_poly(state: [u64; 1], eta: int, e: [mod 3329; 256])
+    requires 1 <= eta and eta <= 32
+    loop(i in 0 ..< 256)
+        bits = next_random(state)
+        v = 0
+        loop(j in 0 ..< eta)
+            v = v + (bits.bit[j] as int) - (bits.bit[j + 32] as int)
+        e[i] = v as mod 3329
+
+function poly_add(a: [mod 3329; 256], b: [mod 3329; 256], c: [mod 3329; 256])
+    loop(i in 0 ..< 256)
+        c[i] = a[i] + b[i]
+
+# ---- the toy scheme ---------------------------------------------------------
+# Key generation: public (a, t = a*s + e), secret s.
+function keygen(state: [u64; 1], eta: int, a: [mod 3329; 256], t: [mod 3329; 256],
+                s: [mod 3329; 256])
+    requires 1 <= eta and eta <= 32
+    e = [0 as mod 3329; 256]
+    uniform_poly(state, a)
+    noise_poly(state, eta, s)
+    noise_poly(state, eta, e)
+    poly_mul_ntt(a, s, t)
+    poly_add(t, e, t)
+
+# Encrypt 256 bits (one per coefficient):  u = a*r + e1,  v = t*r + e2 + m * q/2
+function encrypt(state: [u64; 1], eta: int, a: [mod 3329; 256], t: [mod 3329; 256],
+                 msg: bytes[32], u: [mod 3329; 256], v: [mod 3329; 256])
+    requires 1 <= eta and eta <= 32
+    r = [0 as mod 3329; 256]
+    e1 = [0 as mod 3329; 256]
+    e2 = [0 as mod 3329; 256]
+    noise_poly(state, eta, r)
+    noise_poly(state, eta, e1)
+    noise_poly(state, eta, e2)
+    poly_mul_ntt(a, r, u)
+    poly_add(u, e1, u)
+    poly_mul_ntt(t, r, v)
+    poly_add(v, e2, v)
+    loop(i in 0 ..< 256)
+        bit = (msg[i / 8] >> ((i % 8) as u8)) & 1
+        v[i] = v[i] + ((bit as int) * 1665) as mod 3329       # 1665 = about q/2
+
+# Decrypt: w = v - s*u = m*q/2 + (small noise).  A coefficient near q/2 is a 1.
+#   bit = round(2w / q) mod 2, computed WITHOUT dividing a secret by q
+#   (a division would leak time: KyberSlash, lab 2.3).  The Barrett form
+#   ((2w + 1665) * 80635) >> 28 gives the same bit for every w in 0..3328.
+function decrypt(secret s: [mod 3329; 256], u: [mod 3329; 256], v: [mod 3329; 256],
+                 msg: bytes[32])
+    su = [0 as mod 3329; 256]
+    poly_mul_ntt(s, u, su)
+    loop(k in 0 ..< 32)
+        msg[k] = 0
+    loop(i in 0 ..< 256)
+        w = (v[i] - su[i]) as int
+        bit = (((w << 1) + 1665) * 80635 >> 28) & 1
+        msg[i / 8] = msg[i / 8] | ((bit as u8) << ((i % 8) as u8))
+
+function count_bit_errors(a: bytes[32], b: bytes[32]) -> int
+    n = 0
+    loop(i in 0 ..< 32)
+        d = a[i] xor b[i]
+        loop(j in 0 ..< 8)
+            n = n + (d.bit[j] as int)
+    return n
+
+# ---- main -------------------------------------------------------------------
+rng = [0x2545f4914f6cdd1d as u64; 1]
+a = [0 as mod 3329; 256]
+t = [0 as mod 3329; 256]
+s = [0 as mod 3329; 256]
+keygen(rng, 2, a, t, s)                       # eta = 2, as in ML-KEM-768/1024
+msg: bytes[32] = "attack at dawn, 0x1d, PQC rocks!"
+u = [0 as mod 3329; 256]
+v = [0 as mod 3329; 256]
+encrypt(rng, 2, a, t, msg, u, v)
+out = [0 as u8; 32]
+decrypt(s, u, v, out)
+print "secret key s starts: " + str(s[0]) + ", " + str(s[1]) + ", " + str(s[2]) + "  (small: 3327 = -2)"
+print "wrong bits after decryption: " + str(count_bit_errors(msg, out)) + " of 256"
+
+# ---- tests ------------------------------------------------------------------
+test "NTT multiplication = schoolbook multiplication"
+    rng = [12345 as u64; 1]
+    a = [0 as mod 3329; 256]
+    b = [0 as mod 3329; 256]
+    uniform_poly(rng, a)
+    uniform_poly(rng, b)
+    fast = [0 as mod 3329; 256]
+    slow = [0 as mod 3329; 256]
+    poly_mul_ntt(a, b, fast)
+    poly_mul_school(a, b, slow)
+    expect ct_equal(fast, slow)
+
+test "decrypt(encrypt(m)) = m with Kyber's noise (eta = 2)"
+    rng = [777 as u64; 1]
+    a = [0 as mod 3329; 256]
+    t = [0 as mod 3329; 256]
+    s = [0 as mod 3329; 256]
+    keygen(rng, 2, a, t, s)
+    msg: bytes[32] = "0123456789abcdefghijklmnopqrstuv"
+    u = [0 as mod 3329; 256]
+    v = [0 as mod 3329; 256]
+    encrypt(rng, 2, a, t, msg, u, v)
+    out = [0 as u8; 32]
+    decrypt(s, u, v, out)
+    expect ct_equal(msg, out)
+
+test "the Barrett rounding equals round(2w/q) mod 2 for every w"
+    ok = true
+    loop(w in 0 ..< 3329)
+        fast = (((w << 1) + 1665) * 80635 >> 28) & 1
+        slow = ((2 * w + 1664) / 3329) % 2
+        if fast is not slow
+            ok = false
+    expect ok
+
+# ---- experiment: more noise, more decryption failures -------------------------
+experiment "wrong bits (of 256) as the noise grows"
+    loop(eta from 4 to 32 step 4)
+        rng = [99 as u64; 1]
+        a = [0 as mod 3329; 256]
+        t = [0 as mod 3329; 256]
+        s = [0 as mod 3329; 256]
+        keygen(rng, eta, a, t, s)
+        msg: bytes[32] = "0123456789abcdefghijklmnopqrstuv"
+        u = [0 as mod 3329; 256]
+        v = [0 as mod 3329; 256]
+        encrypt(rng, eta, a, t, msg, u, v)
+        out = [0 as u8; 32]
+        decrypt(s, u, v, out)
+        plot "wrong bits", eta, count_bit_errors(msg, out)

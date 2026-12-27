@@ -1,0 +1,166 @@
+# torjane 2
+# Lab 4.3 - The CBC padding oracle: "bad padding" errors decrypt everything
+#
+#   python -m minicomp run  examples/labs/4_3_padding_oracle.tj
+#   python -m minicomp test examples/labs/4_3_padding_oracle.tj
+#
+# THE STORY
+#   CBC needs the message length to be a multiple of 16, so PKCS#7 adds n
+#   bytes of value n at the end (01, or 02 02, ... or 16 bytes of 10).
+#   A server decrypts what we send and answers "bad padding" or "OK" (or
+#   just takes a different time).  That ONE bit is enough (Vaudenay, 2002):
+#     CBC decrypts block i as  P_i = D(C_i) xor C_{i-1}.  We control C_{i-1}.
+#     Change its last byte until the server says "padding OK": then the last
+#     byte of D(C_i) xor our byte is 01, so we know that byte of D(C_i).
+#     Then aim for 02 02, 03 03 03, ... - at most 256 tries per byte.
+#   Real cases: ASP.NET (2010), POODLE on SSL 3.0 (2014), Lucky Thirteen
+#   (2013, a timing version against TLS).
+#
+# THE FIX
+#   Authenticate the ciphertext BEFORE decrypting (encrypt-then-MAC), or use
+#   an AEAD mode like AES-GCM.  Then a changed ciphertext is rejected before
+#   the padding is ever looked at, and every rejection looks the same.
+#
+# Simulation note: to keep the VM quick, the server remembers D(C) for the
+# last block it decrypted.  This changes the speed only, not one answer.
+
+use aes
+
+# ---- the server ------------------------------------------------------------
+# srv holds what only the server knows: round keys and the inverse S-box.
+# The attacker never reads it; it is passed along only so that the attack
+# code can "send a request".
+function server_decrypt_block(rk: bytes[176], inv_box: bytes[256], block: bytes[16],
+                              cache_in: bytes[16], cache_out: bytes[16], out: bytes[16])
+    if not ct_equal(block, cache_in)                    # a new block: really decrypt it
+        copy16(cache_in, block)
+        copy16(cache_out, block)
+        aes128_decrypt(rk, inv_box, cache_out)
+    copy16(out, cache_out)
+
+function copy16(dst: bytes[16], src: bytes[16])
+    loop(i in 0 ..< 16)
+        dst[i] = src[i]
+
+# True if the last n bytes are all n, with 1 <= n <= 16 (PKCS#7).
+function padding_ok(p: bytes[16]) -> bool
+    n = p[15] as int
+    if n < 1 or n > 16
+        return false
+    loop(i in 16 - n ..< 16)
+        if (p[i] as int) is not n
+            return false
+    return true
+
+# The oracle: decrypt (prev, block) and say only whether the padding is right.
+function oracle(rk: bytes[176], inv_box: bytes[256], cache_in: bytes[16], cache_out: bytes[16],
+                prev: bytes[16], block: bytes[16]) -> bool
+    d = [0 as u8; 16]
+    server_decrypt_block(rk, inv_box, block, cache_in, cache_out, d)
+    loop(i in 0 ..< 16)
+        d[i] = d[i] xor prev[i]
+    return padding_ok(d)
+
+# ---- the attacker ---------------------------------------------------------------
+# Find D(block) byte by byte, from the last byte to the first.  'queries'
+# counts the requests sent.  Returns false if a byte could not be found.
+function recover_intermediate(rk: bytes[176], inv_box: bytes[256], cache_in: bytes[16],
+                              cache_out: bytes[16], block: bytes[16], inter: bytes[16],
+                              queries: [int; 1]) -> bool
+    fake = [0 as u8; 16]
+    loop(pad from 1 to 16)
+        pos = 16 - pad
+        loop(j in pos + 1 ..< 16)                       # bytes we know: make them = pad
+            fake[j] = inter[j] xor (pad as u8)
+        found = false
+        g = 0
+        loop(while not found and g < 256)
+            fake[pos] = g as u8
+            queries[0] = queries[0] + 1
+            if oracle(rk, inv_box, cache_in, cache_out, fake, block)
+                found = true
+                if pad == 1 and pos > 0                 # rule out "02 02" by luck:
+                    fake[pos - 1] = fake[pos - 1] xor 0xff    # change the byte before
+                    queries[0] = queries[0] + 1
+                    found = oracle(rk, inv_box, cache_in, cache_out, fake, block)
+                    fake[pos - 1] = fake[pos - 1] xor 0xff
+            if not found
+                g = g + 1
+        if not found
+            return false
+        inter[pos] = (g as u8) xor (pad as u8)
+    return true
+
+# ---- main -------------------------------------------------------------------
+sbox = [0 as u8; 256]
+inv_box = [0 as u8; 256]
+aes_sbox_table(sbox)
+aes_inv_sbox_table(inv_box)
+key: bytes[16] = "server-only key!"
+rk = [0 as u8; 176]
+aes128_expand_key(key, sbox, rk)
+
+# The server encrypts a cookie with CBC: IV, then 2 blocks ("est" + 13 bytes of padding).
+iv: bytes[16] = [0x1f, 0x88, 0x02, 0x7a, 0xc4, 0x39, 0x5e, 0x91, 0x0b, 0xd7, 0x66, 0x23, 0xfa, 0x40, 0xae, 0x15]
+p1: bytes[16] = "user=bob;role=gu"
+p2: bytes[16] = "est"
+loop(i in 3 ..< 16)                                  # PKCS#7: 13 bytes of value 13
+    p2[i] = 13
+c1 = p1
+loop(i in 0 ..< 16)
+    c1[i] = c1[i] xor iv[i]
+aes128_encrypt(rk, sbox, c1)
+c2 = p2
+loop(i in 0 ..< 16)
+    c2[i] = c2[i] xor c1[i]
+aes128_encrypt(rk, sbox, c2)
+print "intercepted cookie: IV + 2 encrypted blocks"
+
+cache_in = [0 as u8; 16]
+cache_out = [0 as u8; 16]
+queries = [0; 1]
+inter = [0 as u8; 16]
+out = ""
+ok = recover_intermediate(rk, inv_box, cache_in, cache_out, c1, inter, queries)
+loop(i in 0 ..< 16)
+    out = out + ascii(inter[i] xor iv[i])
+ok = ok and recover_intermediate(rk, inv_box, cache_in, cache_out, c2, inter, queries)
+loop(i in 0 ..< 3)
+    out = out + ascii(inter[i] xor c1[i])
+print "decrypted with only 'padding OK?' answers: \"" + out + "\"  (ok: " + str(ok) + ")"
+print "requests sent: " + str(queries[0]) + "  (at most 256 per byte; about 128 on average)"
+
+# ---- tests ------------------------------------------------------------------
+test "PKCS#7 padding check"
+    p: bytes[16] = "abcdefghijklmno"
+    p[15] = 1
+    expect padding_ok(p)
+    p[15] = 2
+    expect not padding_ok(p)
+    p[14] = 2
+    expect padding_ok(p)
+    p[15] = 0
+    expect not padding_ok(p)
+    p[15] = 17
+    expect not padding_ok(p)
+
+test "the attack finds D(C) exactly"
+    sbox = [0 as u8; 256]
+    inv_box = [0 as u8; 256]
+    aes_sbox_table(sbox)
+    aes_inv_sbox_table(inv_box)
+    key: bytes[16] = "0123456789abcdef"
+    rk = [0 as u8; 176]
+    aes128_expand_key(key, sbox, rk)
+    cache_in = [0 as u8; 16]
+    cache_out = [0 as u8; 16]
+    queries = [0; 1]
+    c = [0 as u8; 16]
+    loop(i in 0 ..< 16)
+        c[i] = (37 * i + 5) as u8
+    inter = [0 as u8; 16]
+    expect recover_intermediate(rk, inv_box, cache_in, cache_out, c, inter, queries)
+    real = c
+    aes128_decrypt(rk, inv_box, real)
+    expect ct_equal(inter, real)
+    expect queries[0] <= 16 * 257

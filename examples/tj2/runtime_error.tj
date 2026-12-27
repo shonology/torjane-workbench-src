@@ -1,0 +1,7 @@
+# torjane 2: runtime_error.tj - compiles fine, fails while running
+function divide(a: int, b: int) -> int
+    return a / b
+
+
+items = 0
+print("average = " + str(divide(100, items)))

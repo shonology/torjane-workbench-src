@@ -1,0 +1,31 @@
+# torjane 2
+# lib/bits.tj - small bit helpers.         use bits
+#
+# All of them are constant time (no branch, no table), so they are safe on
+# 'secret' values.  They are used by the power-analysis lab: a chip's power
+# draw follows the Hamming weight (number of 1 bits) of the data it handles.
+
+# Number of 1 bits in x (the "SWAR" method: add neighbouring bits in parallel).
+function hamming_weight(secret x: u32) -> int
+    x = x - ((x >> 1) & 0x55555555)                  # pairs of bits
+    x = (x & 0x33333333) + ((x >> 2) & 0x33333333)   # groups of 4
+    x = (x + (x >> 4)) & 0x0f0f0f0f                  # groups of 8
+    return ((x * 0x01010101) >> 24) as int           # add the 4 bytes
+
+function hamming_weight8(secret x: u8) -> int
+    return x as u32 |> hamming_weight
+
+# How many bits differ between a and b.
+function hamming_distance8(secret a: u8, secret b: u8) -> int
+    return (a xor b) |> hamming_weight8
+
+# 1 if x has an odd number of 1 bits, else 0.
+function parity32(secret x: u32) -> int
+    return hamming_weight(x) & 1
+
+test "hamming weights"
+    expect hamming_weight(0) is 0
+    expect hamming_weight(0xffffffff) is 32
+    expect hamming_weight8(0xb5) is 5
+    expect hamming_distance8(0x0f, 0xf0) is 8
+    expect parity32(7) is 1 and parity32(3) is 0

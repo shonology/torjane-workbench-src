@@ -1,0 +1,244 @@
+# torjane 2: overflow_lab.tj - three classic memory/password bugs, and their fixes.
+#
+# Torjane itself is memory-safe: every a[i] is bounds-checked.  So, to study
+# the bugs C programs have, we SIMULATE a C stack frame as one flat byte array
+# ("mem") and lay out variables inside it the way a C compiler would:
+#
+#     offset  0..15   char input_buf[16]     <- the user types a password here
+#     offset 16       char authenticated     <- 1 = logged in   (right after the buffer!)
+#     offset 17..23   padding
+#     offset 24..39   char stored_pw[16]     <- the real password, kept in memory
+#     offset 40..63   other data
+#
+# Inside "mem" every index is legal, so Torjane's own checks (and even C's
+# AddressSanitizer) cannot see the bug: one variable overflows into the next.
+# That is exactly why real overflows are dangerous.
+#
+#   Part 1  Buffer overflow (CWE-121/787): a long password overwrites 'authenticated'.
+#   Part 2  Over-read / memory leak (CWE-125, like Heartbleed): reply leaks stored_pw.
+#   Part 3  Timing side channel (CWE-208): an early-exit compare lets a guesser
+#           recover the password one character at a time.
+#   Part 4  The same overflow on a REAL Torjane array is stopped at run time.
+#
+# Run:    python -m minicomp run    examples/overflow_lab.tj
+# Study:  python -m minicomp disasm examples/overflow_lab.tj --source examples/overflow_lab.tj
+
+# ------------------------------------------------------------ helpers
+# Print `count` bytes of mem starting at `start`, as hex (what an attacker receives).
+function dump(mem: bytes[64], start: int, count: int) -> string
+    out = ""
+    i = 0
+    loop(while i < count)
+        out = out + hex(mem[start + i]) + " "
+        i = i + 1
+
+    return out
+
+
+# Put the real password "hunter2" (7 bytes) into the frame at offset 24.
+function store_password(mem: bytes[64])
+    mem[24] = 0x68; mem[25] = 0x75; mem[26] = 0x6e; mem[27] = 0x74    # h u n t
+    mem[28] = 0x65; mem[29] = 0x72; mem[30] = 0x32                    # e r 2
+
+
+# Hex of the guessed characters (Torjane has no char type yet).
+function dump_guess(g: bytes[16]) -> string
+    out = ""
+    i = 0
+    loop(while i < 7)
+        out = out + hex(g[i])
+        i = i + 1
+
+    return out
+
+
+# ------------------------------------------------------------ Part 1: overflow
+# VULNERABLE: copies n bytes into a 16-byte buffer without checking n.
+# This is C's strcpy(input_buf, input) / gets(input_buf).
+function vulnerable_copy(mem: bytes[64], input: bytes[32], n: int)
+    i = 0
+    loop(while i < n)                   # BUG: the bound is the INPUT length, not 16
+        mem[0 + i] = input[i]
+        i = i + 1
+
+
+
+# FIXED: refuses input that does not fit (and leaves room for nothing else).
+function safe_copy(mem: bytes[64], input: bytes[32], n: int) -> bool
+    if n > 16
+        return false                    # reject instead of truncating silently
+
+    i = 0
+    loop(while i < n)
+        mem[0 + i] = input[i]
+        i = i + 1
+
+    return true
+
+
+# Compare the typed password (offset 0) with the stored one (offset 24).
+function passwords_match(mem: bytes[64], n: int) -> bool
+    if n != 7
+        return false
+
+    i = 0
+    loop(while i < 7)
+        if mem[i] != mem[24 + i]
+            return false
+
+        i = i + 1
+
+    return true
+
+
+# The login routine, written the way many C tutorials write it:
+#     char authenticated = 0; strcpy(buf, input);
+#     if (strcmp(buf, pw) == 0) authenticated = 1;   return authenticated;
+function login(mem: bytes[64], input: bytes[32], n: int, safe: bool) -> bool
+    mem[16] = 0                                     # authenticated = 0
+    if safe
+        if not safe_copy(mem, input, n)
+            return false
+
+    else
+        vulnerable_copy(mem, input, n)              # may overwrite mem[16]!
+
+    if passwords_match(mem, n)
+        mem[16] = 1
+
+    return mem[16] != 0                             # trusts memory the attacker wrote
+
+
+# ------------------------------------------------------------ Part 2: over-read
+# VULNERABLE "echo" (heartbeat) service: the client says how many bytes to send
+# back, and the server believes it.  Asking for 40 bytes of a 16-byte buffer
+# returns whatever lies behind it - here, the stored password.
+function echo_vulnerable(mem: bytes[64], claimed_len: int) -> string
+    return dump(mem, 0, claimed_len)                # BUG: claimed_len never checked
+
+
+function echo_safe(mem: bytes[64], claimed_len: int, real_len: int) -> string
+    if claimed_len > real_len or claimed_len > 16
+        return "rejected: length mismatch"          # the Heartbleed fix
+
+    return dump(mem, 0, claimed_len)
+
+
+# ------------------------------------------------------------ Part 3: timing
+# How long a login attempt takes, in loop steps.  An attacker on the network
+# cannot see the password, but can measure this time.
+#   early exit:    stops at the first wrong character  -> time leaks how many are right
+#   constant time: always looks at every character      -> time leaks nothing
+function compare_time(secret: bytes[16], guess: bytes[16], n: int, constant_time: bool) -> int
+    steps = 0
+    diff: u8 = 0
+    i = 0
+    loop(while i < n)
+        steps = steps + 1
+        if constant_time
+            diff = diff | (secret[i] ^ guess[i])    # accumulate, never branch on secrets
+        else
+            if secret[i] != guess[i]
+                return steps                        # BUG: returns early
+
+
+        i = i + 1
+
+    if not constant_time
+        steps = steps + 1                           # a correct login does extra work
+    # (opening the session): also visible
+    return steps
+
+
+# The password guesser: for each position try every printable character and
+# keep the one that makes the login take LONGEST.
+function guess_password(secret: bytes[16], n: int, constant_time: bool, guess: bytes[16]) -> int
+    queries = 0
+    pos = 0
+    loop(while pos < n)
+        best: u8 = 32
+        best_time = -1
+        c: u8 = 32                                  # printable ASCII: 32 .. 126
+        loop(while c <= 126)
+            guess[pos] = c
+            t = compare_time(secret, guess, n, constant_time)
+            queries = queries + 1
+            if t > best_time
+                best_time = t
+                best = c
+
+            c = c + 1
+
+        guess[pos] = best
+        pos = pos + 1
+
+    return queries
+
+
+function same(a: bytes[16], b: bytes[16], n: int) -> bool
+    i = 0
+    loop(while i < n)
+        if a[i] != b[i]
+            return false
+
+        i = i + 1
+
+    return true
+
+
+# ============================================================ main program
+mem = [0 as u8; 64]
+store_password(mem)
+
+print("=== Part 1: buffer overflow ===")
+# A wrong password: 16 'A's, then one extra byte 0x01 that lands on mem[16].
+attack = [0x41 as u8; 32]
+attack[16] = 0x01
+ok = login(mem, attack, 17, false)
+print("vulnerable login with 17 bytes of junk: access granted = " + str(ok))
+print("  bytes 0..17 of the frame after the copy: " + dump(mem, 0, 18))
+ok_safe = login(mem, attack, 17, true)
+print("safe login with the same input:         access granted = " + str(ok_safe))
+
+right = [0 as u8; 32]
+right[0] = 0x68; right[1] = 0x75; right[2] = 0x6e; right[3] = 0x74
+right[4] = 0x65; right[5] = 0x72; right[6] = 0x32
+print("safe login with 'hunter2':              access granted = " + str(login(mem, right, 7, true)))
+
+print("")
+print("=== Part 2: over-read (memory leak) ===")
+# The client sent 4 bytes ("ping") but claims it sent 40.
+mem[0] = 0x70; mem[1] = 0x69; mem[2] = 0x6e; mem[3] = 0x67
+print("vulnerable echo, 40 bytes claimed: " + echo_vulnerable(mem, 40))
+print("  -> bytes 24..30 (68 75 6e 74 65 72 32) spell 'hunter2': the password leaked")
+print("safe echo, 40 bytes claimed:       " + echo_safe(mem, 40, 4))
+
+print("")
+print("=== Part 3: timing side channel ===")
+secret = [0 as u8; 16]
+k = 0
+loop(while k < 7)
+    secret[k] = mem[24 + k]
+    k = k + 1
+
+guess = [0x20 as u8; 16]
+q = guess_password(secret, 7, false, guess)
+print("early-exit compare:    guessed '" + dump_guess(guess) + "' in " + str(q) +
+      " tries, correct = " + str(same(secret, guess, 7)))
+guess2 = [0x20 as u8; 16]
+q2 = guess_password(secret, 7, true, guess2)
+print("constant-time compare: guessed '" + dump_guess(guess2) + "' in " + str(q2) +
+      " tries, correct = " + str(same(secret, guess2, 7)))
+print("  (brute force would need up to 95^7 = 69,833,729,609,375 tries)")
+
+print("")
+print("=== Part 4: the same overflow on a real Torjane array ===")
+real_overflow = false               # set to true to watch Torjane stop it
+buf = [0 as u8; 16]
+print("buf holds " + str(len(buf)) + " bytes; the loop below tries to write 17")
+i = 0
+loop(while i < 17 and real_overflow)
+    buf[i] = 0x41                   # i = 16 -> runtime error: index out of bounds
+    i = i + 1
+
+print("set real_overflow = true to see: array index 16 is out of bounds for length 16")

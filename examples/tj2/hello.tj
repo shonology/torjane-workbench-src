@@ -1,0 +1,3 @@
+# torjane 2: hello.tj - the smallest useful Torjane program
+name = "Torjane"
+print("Hello from " + name + "!")

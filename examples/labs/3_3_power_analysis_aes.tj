@@ -1,0 +1,161 @@
+# torjane 2
+# Lab 3.3 - Correlation power analysis (CPA) on the AES S-box, simulated
+#
+#   python -m minicomp run        examples/labs/3_3_power_analysis_aes.tj
+#   python -m minicomp test       examples/labs/3_3_power_analysis_aes.tj
+#   python -m minicomp experiment examples/labs/3_3_power_analysis_aes.tj
+#
+# THE STORY
+#   A smart card computes  y = S(p xor k)  (the first step of AES) with a
+#   secret key byte k.  A chip uses more power when more bits are 1, so the
+#   power you measure follows the Hamming weight HW(y), plus noise.
+#   You may send it plaintexts p and record one power number per run.
+#
+# THE ATTACK (Brier, Clavier and Olivier, 2004)
+#   For every guess g of the key byte (only 256!), predict HW(S(p xor g)) for
+#   each recorded run and compute the correlation with the measured power.
+#   The right guess correlates; the 255 wrong ones look like noise.
+#
+# WHAT IT SHOWS
+#   'use aes' computes the S-box WITHOUT a table and in constant time, so the
+#   timing checker is happy - and the key still leaks through power.  Constant
+#   time is not enough against power analysis; the real defence is masking
+#   (computing on k xor random) and hiding (noise, shuffling).
+#   Here the "power trace" is simulated: no hardware, no real device.
+
+use aes, bits
+
+# ---- randomness (xorshift64, for the simulation only) -----------------------
+function next_random(state: [u64; 1]) -> u64
+    x = state[0]
+    x = x xor (x << 13)
+    x = x xor (x >> 7)
+    x = x xor (x << 17)
+    state[0] = x
+    return x
+
+# Noise between about -noise and +noise (a sum of coin flips, so bell-shaped).
+function gauss_noise(state: [u64; 1], noise: int) -> int
+    requires 0 <= noise and noise <= 64
+    bits = next_random(state)
+    total = 0
+    loop(j in 0 ..< noise)
+        total = total + (bits.bit[j] as int)
+    return 2 * total - noise
+
+# ---- the simulated device -----------------------------------------------------
+# One measurement: 2 units of power per 1 bit of the S-box output, plus noise.
+function measure_power(secret key: u8, plaintext: u8, state: [u64; 1], noise: int) -> int
+    requires 0 <= noise and noise <= 64
+    y = aes_sbox(plaintext xor key)
+    return 2 * hamming_weight8(y) + gauss_noise(state, noise)
+
+# Record n runs with random plaintexts.
+function record(secret key: u8, n: int, noise: int, seed: u64,
+                plaintexts: bytes[1000], power: [int; 1000])
+    requires 0 <= n and n <= 1000 and 0 <= noise and noise <= 64
+    state = [seed; 1]
+    loop(i in 0 ..< n)
+        p = (next_random(state) & 255) as u8
+        plaintexts[i] = p
+        power[i] = measure_power(key, p, state, noise)
+
+# ---- the attack -------------------------------------------------------------
+# Correlation of the guess g with the first n traces, in percent (-100..100).
+# Pearson: r = cov / sqrt(var_h * var_p), with every sum kept as an integer.
+function correlation(g: u8, n: int, plaintexts: bytes[1000], power: [int; 1000],
+                     sbox: bytes[256], hw: [int; 256]) -> int
+    requires 2 <= n and n <= 1000
+    sh = 0; sp = 0; shh = 0; spp = 0; shp = 0
+    loop(i in 0 ..< n)
+        h = hw[sbox[plaintexts[i] xor g]]      # predicted power for this guess
+        p = power[i]
+        sh = sh + h; sp = sp + p
+        shh = shh + h * h; spp = spp + p * p; shp = shp + h * p
+    cov = n * shp - sh * sp
+    var_h = n * shh - sh * sh
+    var_p = n * spp - sp * sp
+    if var_h <= 0 or var_p <= 0
+        return 0
+    root = isqrt((var_h as big) * (var_p as big))
+    if root == 0
+        return 0
+    return ((cov as big) * 100 / root) as int
+
+function make_tables(sbox: bytes[256], hw: [int; 256])
+    aes_sbox_table(sbox)
+    loop(i in 0 ..< 256)
+        hw[i] = hamming_weight8(i as u8)
+
+# The guess with the highest correlation.
+function best_guess(n: int, plaintexts: bytes[1000], power: [int; 1000]) -> int
+    requires 2 <= n and n <= 1000
+    sbox = [0 as u8; 256]
+    hw = [0; 256]
+    make_tables(sbox, hw)
+    best = 0
+    best_r = -1000
+    loop(g in 0 ..< 256)
+        r = correlation(g as u8, n, plaintexts, power, sbox, hw)
+        if r > best_r
+            best_r = r
+            best = g
+    return best
+
+# ---- main -------------------------------------------------------------------
+secret key: u8 = 0x3c
+plaintexts = [0 as u8; 1000]
+power = [0; 1000]
+record(key, 300, 16, 2026, plaintexts, power)
+print "recorded 300 power measurements, e.g. " + str(power[0]) + ", " + str(power[1]) + ", " + str(power[2])
+g = best_guess(300, plaintexts, power)
+print "best key guess: " + hex(g as u8) + "   (the device's key is 0x3c)"
+
+# ---- tests ------------------------------------------------------------------
+test "CPA finds the key from 150 noisy traces"
+    secret key: u8 = 0xa7
+    plaintexts = [0 as u8; 1000]
+    power = [0; 1000]
+    record(key, 150, 16, 7, plaintexts, power)
+    expect best_guess(150, plaintexts, power) is 0xa7
+
+test "without noise the right guess correlates 100%"
+    secret key: u8 = 0x11
+    plaintexts = [0 as u8; 1000]
+    power = [0; 1000]
+    record(key, 100, 0, 5, plaintexts, power)
+    sbox = [0 as u8; 256]
+    hw = [0; 256]
+    make_tables(sbox, hw)
+    expect correlation(0x11, 100, plaintexts, power, sbox, hw) is 100
+    expect correlation(0x12, 100, plaintexts, power, sbox, hw) < 50
+
+# ---- experiments ---------------------------------------------------------------
+experiment "correlation of every key guess (300 traces): one spike = the key"
+    secret key: u8 = 0x3c
+    plaintexts = [0 as u8; 1000]
+    power = [0; 1000]
+    record(key, 300, 16, 2026, plaintexts, power)
+    sbox = [0 as u8; 256]
+    hw = [0; 256]
+    make_tables(sbox, hw)
+    loop(g in 0 ..< 256)
+        plot "correlation %", g, correlation(g as u8, 300, plaintexts, power, sbox, hw)
+
+experiment "how many traces are needed? (right key vs the best wrong key)"
+    secret key: u8 = 0x3c
+    plaintexts = [0 as u8; 1000]
+    power = [0; 1000]
+    record(key, 400, 64, 99, plaintexts, power)      # much more noise
+    sbox = [0 as u8; 256]
+    hw = [0; 256]
+    make_tables(sbox, hw)
+    loop(n from 10 to 400 step 65)
+        plot "right key", n, correlation(0x3c, n, plaintexts, power, sbox, hw)
+        wrong = -100
+        loop(g in 0 ..< 256)
+            if g is not 0x3c
+                r = correlation(g as u8, n, plaintexts, power, sbox, hw)
+                if r > wrong
+                    wrong = r
+        plot "best wrong key", n, wrong

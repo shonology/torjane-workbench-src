@@ -1,0 +1,37 @@
+// features.tj - tour of the language
+
+fn is_prime(n: int) -> bool {
+    if n < 2 { return false; }
+    let d = 2;
+    while d * d <= n {
+        if n % d == 0 { return false; }
+        d = d + 1;
+    }
+    return true;
+}
+
+fn greet(who: string) {
+    print("Hi, " + who + " (" + str(len(who)) + " letters)");
+}
+
+// Constant folding: the optimizer computes this at compile time.
+let seconds_per_day: int = 60 * 60 * 24;
+print(seconds_per_day);
+
+let count = 0;
+let n = 1;
+while n <= 50 {
+    if is_prime(n) { count = count + 1; }
+    n = n + 1;
+}
+print("primes up to 50: " + str(count));
+
+greet("Ada");
+
+// Short-circuit: the right side is never evaluated when the left decides.
+let safe = count == 0 or 100 / count > 5;
+print(safe);
+
+// Integer division truncates toward zero, like C.
+print(-7 / 2);
+print(-7 % 2);

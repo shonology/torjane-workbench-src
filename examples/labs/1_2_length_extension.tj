@@ -1,0 +1,200 @@
+# torjane 2
+# Lab 1.2 - Length extension: why MAC = sha256(key || message) is broken
+#
+#   python -m minicomp run  examples/labs/1_2_length_extension.tj
+#   python -m minicomp test examples/labs/1_2_length_extension.tj
+#
+# THE STORY
+#   A server signs requests with  tag = sha256(key || message)  and a 16-byte
+#   secret key.  You see one signed request:  "user=bob"  and its tag.
+#   Without the key, can you sign  "user=bob" + padding + ";admin=1" ?
+#
+# WHY IT WORKS
+#   SHA-256 reads the input in 64-byte blocks, and the tag IS the internal
+#   state after the last block.  So an attacker can load the tag back as the
+#   state and keep hashing more blocks, as if the server had continued.
+#   The only cost: the server's padding bytes end up inside the new message.
+#   (Real cases: Flickr's API signatures in 2009.)
+#
+# THE FIX
+#   HMAC (RFC 2104) hashes twice with two different key blocks; the outer hash
+#   hides the inner state.  The last test shows the same trick failing.
+#
+# Layout of the forged message (key 16 + "user=bob" 8 = 24 bytes hashed):
+#   [ key 16 ][ user=bob 8 ][ 0x80, zeros, length 192 bits ][ ;admin=1 ]
+#   |<------------- first 64-byte block ---------------->|
+
+use sha256
+
+# ---- hashing helper: the last 0..119 bytes of a message ----------------------
+# Pads data[0 .. n-1] (0x80, zeros, the length in bits) into one block, or two
+# when n > 55, and compresses them.  total = length of the whole message.
+function hash_tail(h: [u32; 8], data: bytes[128], n: int, total: int)
+    requires 0 <= n and n <= 119 and n <= total and total < 0x0fffffffffffffff
+    padded = [0 as u8; 128]
+    loop(i in 0 ..< n)
+        padded[i] = data[i]
+    padded[n] = 0x80
+    blocks = 1
+    if n > 55
+        blocks = 2
+    bits_len = total * 8
+    loop(i in 0 ..< 8)
+        padded[64 * blocks - 1 - i] = ((bits_len >> (8 * i)) & 255) as u8
+    loop(b in 0 ..< blocks)
+        part = [0 as u8; 64]
+        loop(i in 0 ..< 64)
+            part[i] = padded[64 * b + i]
+        block = [0 as u32; 16]
+        sha256_load_block(part, block)
+        sha256_compress(h, block)
+
+# ---- the server ---------------------------------------------------------
+# tag = sha256(key || msg[0 .. n-1]), for 16 + n up to 119 bytes.
+function server_tag(secret key: bytes[16], msg: bytes[128], n: int, out: bytes[32])
+    requires 0 <= n and n <= 103
+    data = [0 as u8; 128]
+    loop(i in 0 ..< 16)
+        data[i] = key[i]
+    loop(i in 0 ..< n)
+        data[16 + i] = msg[i]
+    h = [0 as u32; 8]
+    sha256_init(h)
+    hash_tail(h, data, 16 + n, 16 + n)
+    sha256_store(h, out)
+
+function server_accepts(secret key: bytes[16], msg: bytes[128], n: int, tag: bytes[32]) -> bool
+    requires 0 <= n and n <= 103
+    good = [0 as u8; 32]
+    server_tag(key, msg, n, good)
+    return ct_equal(good, tag)              # constant-time compare (see the KyberSlash lab)
+
+# ---- the attacker (no key!) -----------------------------------------------
+# Build  msg || padding || extra  into forged, return its length.
+function forge_message(msg: bytes[128], n: int, key_len: int, extra: bytes[8],
+                       forged: bytes[128]) -> int
+    requires 0 <= n and key_len + n <= 55
+    loop(i in 0 ..< n)
+        forged[i] = msg[i]
+    pad_at = n
+    forged[pad_at] = 0x80                   # the padding the server's hash added
+    bits_len = (key_len + n) * 8
+    end_of_block = 64 - key_len             # where the first block ends, in msg
+    loop(i in pad_at + 1 ..< end_of_block)
+        forged[i] = 0
+    loop(i in 0 ..< 8)
+        forged[end_of_block - 1 - i] = ((bits_len >> (8 * i)) & 255) as u8
+    loop(i in 0 ..< 8)
+        forged[end_of_block + i] = extra[i]
+    return end_of_block + 8
+
+# Continue hashing from a known tag: the heart of the attack.
+function forge_tag(tag: bytes[32], extra: bytes[8], forged_len: int, key_len: int,
+                   out: bytes[32])
+    h = [0 as u32; 8]
+    sha256_from_bytes(tag, h)               # the tag IS the hash state
+    data = [0 as u8; 64]
+    loop(i in 0 ..< 8)
+        data[i] = extra[i]
+    sha256_last_block(h, data, 8, key_len + forged_len)
+    sha256_store(h, out)
+
+# ---- the fix: HMAC-SHA256 (RFC 2104) for a 16-byte key, msg up to 119 bytes -
+function hmac_tag(secret key: bytes[16], msg: bytes[128], n: int, out: bytes[32])
+    requires 0 <= n and n <= 119
+    inner_key = [0x36 as u8; 64]            # key xor ipad (the key padded with zeros)
+    outer_key = [0x5c as u8; 64]            # key xor opad
+    loop(i in 0 ..< 16)
+        inner_key[i] = key[i] xor 0x36
+        outer_key[i] = key[i] xor 0x5c
+    block = [0 as u32; 16]
+    h = [0 as u32; 8]
+    sha256_init(h)                          # inner = sha256(ikey || msg)
+    sha256_load_block(inner_key, block)
+    sha256_compress(h, block)
+    hash_tail(h, msg, n, 64 + n)
+    inner_digest = [0 as u8; 32]
+    sha256_store(h, inner_digest)
+    inner = [0 as u8; 128]
+    loop(i in 0 ..< 32)
+        inner[i] = inner_digest[i]
+    sha256_init(h)                          # outer = sha256(okey || inner)
+    sha256_load_block(outer_key, block)
+    sha256_compress(h, block)
+    hash_tail(h, inner, 32, 96)
+    sha256_store(h, out)
+
+function to_hex(b: bytes[32]) -> string
+    s = ""
+    loop(i in 0 ..< 32)
+        s = s + hex(b[i])
+    return s
+
+# ---- main: run the attack ---------------------------------------------------
+secret key: bytes[16] = "k3y-only-server!"
+msg: bytes[128] = "user=bob"
+extra: bytes[8] = ";admin=1"
+
+tag = [0 as u8; 32]
+server_tag(key, msg, 8, tag)
+print "seen:    user=bob   tag " + to_hex(tag)
+
+forged = [0 as u8; 128]
+forged_len = forge_message(msg, 8, 16, extra, forged)
+new_tag = [0 as u8; 32]
+forge_tag(tag, extra, forged_len, 16, new_tag)
+print "forged:  user=bob<padding>;admin=1 (" + str(forged_len) + " bytes)"
+print "         tag " + to_hex(new_tag)
+if server_accepts(key, forged, forged_len, new_tag)
+    print "server:  ACCEPTED the forged request - we are admin, without the key"
+else
+    print "server:  rejected"
+
+# ---- tests ------------------------------------------------------------------
+test "the forged tag is accepted (the attack works)"
+    secret key: bytes[16] = "another key 1234"
+    msg: bytes[128] = "user=bob"
+    extra: bytes[8] = ";admin=1"
+    tag = [0 as u8; 32]
+    server_tag(key, msg, 8, tag)
+    forged = [0 as u8; 128]
+    n = forge_message(msg, 8, 16, extra, forged)
+    new_tag = [0 as u8; 32]
+    forge_tag(tag, extra, n, 16, new_tag)
+    expect n is 56
+    expect server_accepts(key, forged, n, new_tag)
+
+test "the wrong key length gives a wrong tag"
+    secret key: bytes[16] = "another key 1234"
+    msg: bytes[128] = "user=bob"
+    extra: bytes[8] = ";admin=1"
+    tag = [0 as u8; 32]
+    server_tag(key, msg, 8, tag)
+    forged = [0 as u8; 128]
+    n = forge_message(msg, 8, 15, extra, forged)     # attacker guessed 15
+    new_tag = [0 as u8; 32]
+    forge_tag(tag, extra, n, 15, new_tag)
+    expect not server_accepts(key, forged, n, new_tag)
+
+test "HMAC matches RFC 4231-style known answer"
+    # HMAC-SHA256(key = 16 bytes 0x0b, "Hi There"); the RFC uses a 20-byte key,
+    # so this value was computed with Python:  hmac.new(b"\x0b"*16, b"Hi There", "sha256")
+    key = [0x0b as u8; 16]
+    msg: bytes[128] = "Hi There"
+    out = [0 as u8; 32]
+    hmac_tag(key, msg, 8, out)
+    expect to_hex(out) is "492ce020fe2534a5789dc3848806c78f4f6711397f08e7e7a12ca5a4483c8aa6"
+
+test "the same trick fails against HMAC"
+    secret key: bytes[16] = "another key 1234"
+    msg: bytes[128] = "user=bob"
+    extra: bytes[8] = ";admin=1"
+    tag = [0 as u8; 32]
+    hmac_tag(key, msg, 8, tag)
+    forged = [0 as u8; 128]
+    n = forge_message(msg, 8, 16, extra, forged)
+    new_tag = [0 as u8; 32]
+    forge_tag(tag, extra, n, 16, new_tag)
+    real = [0 as u8; 32]
+    hmac_tag(key, forged, n, real)         # what the HMAC server would expect
+    expect not ct_equal(real, new_tag)

@@ -1,0 +1,3 @@
+// hello.tj - the smallest useful Torjane program
+let name = "Torjane";
+print("Hello from " + name + "!");

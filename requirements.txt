@@ -1,0 +1,7 @@
+# All optional. The compiler, Ollama backend, offline backend and workbench use the standard library only.
+anthropic>=2.19   # Claude AI backend
+libclang>=18     # check-c: security checks on real C code
+z3-solver>=4.12  # prove: Z3 proofs of contracts and safety checks
+pyelftools>=0.31 # binary: read Linux ELF files
+pefile>=2023.2   # binary: read Windows .exe/.dll files
+capstone>=5.0    # binary --disasm: machine code listing

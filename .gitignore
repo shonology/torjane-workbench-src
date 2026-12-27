@@ -1,0 +1,13 @@
+__pycache__/
+*.pyc
+.pytest_cache/
+*.bak
+*.mbc
+*.exe
+*.o
+build/
+dist/
+.venv/
+venv/
+.env
+*.jsonl

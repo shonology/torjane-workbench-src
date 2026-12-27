@@ -1,0 +1,13 @@
+# torjane 2: errors.tj - deliberately broken program to try the AI assistant:
+#   python -m minicomp examples/errors.tj --ai
+
+function average(a: int, b: int) -> int
+    total = a + b
+    return totl / 2
+
+
+score: int = "ninety"
+result = average(10)
+if result
+    print("ok")
+

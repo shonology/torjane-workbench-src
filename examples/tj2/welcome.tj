@@ -1,0 +1,66 @@
+# torjane 2
+# welcome.tj - a tour of Torjane 2, the pseudocode-style Torjane.
+#
+#   python -m minicomp run examples/tj2/welcome.tj
+#
+# No braces and no ';': indentation shows the blocks, like Python.
+# A variable is created by its first assignment ('=' or '←' or '<-').
+# There is ONE loop keyword; the brackets say how it loops.
+
+# ---- 1. A constant-time compare (safe against timing attacks) ----------
+function equal(secret a: bytes[16], b: bytes[16]) -> bool
+    diff: u8 ← 0                       # the type matters here, so we write it
+    loop(i from 0 to 15)               # counted loop, 15 included (like slides)
+        diff ← diff | (a[i] xor b[i])  # 'xor' is the same as '^'
+    end loop                           # optional; checked against the indentation
+    return diff == 0 as u8
+
+# ---- 2. stop and skip (break and continue) -----------------------------
+function first_above(xs: [int; 8], limit: int) -> int
+    found = -1
+    loop(i in 0 ..< len(xs))           # range loop, len(xs) excluded
+        if xs[i] < 0
+            skip                       # jump to the next round
+        if xs[i] > limit
+            found ← i
+            stop                       # leave the loop
+    return found
+
+# ---- 3. Visit every element --------------------------------------------
+function total(xs: [int; 8]) -> int
+    requires len(xs) == 8              # contracts work as before
+    sum = 0
+    loop(each x in xs)
+        sum = sum + x
+    return sum
+
+# ---- 4. A tiny hash with rotations (<<< and >>>) ------------------------
+function mix(h: u32, word: u32) -> u32
+    h ← (h xor word) <<< 5
+    h ← h * 0x9e3779b1                # wraps around, as u32 always does
+    return h
+
+# ---- main program ------------------------------------------------------
+key: bytes[16] = [7; 16]
+guess: bytes[16] = [7; 16]
+print "equal: " + str(equal(key, guess))
+
+xs: [int; 8] = [1, -5, 3, 20, 4, 50, 0, 2]
+print "first above 10 is at index " + str(first_above(xs, 10))
+print "total = " + str(total(xs))
+
+h: u32 = 0x811c9dc5
+loop(w from 1 to 4)
+    h ← mix(h, w as u32)
+print "mix = " + hex(h)
+
+countdown = 5
+loop(while countdown > 0)
+    countdown ← countdown - 2
+print "countdown ended at " + str(countdown)
+
+loop(3 times)
+    print "hello"
+
+loop(k from 10 downto 0 step 5)
+    print k

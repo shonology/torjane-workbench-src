@@ -1,0 +1,169 @@
+# torjane 2
+# Lab 1.4 - One repeated nonce gives away a signing key (DSA / ECDSA)
+#
+#   python -m minicomp run  examples/labs/1_4_nonce_reuse.tj
+#   python -m minicomp test examples/labs/1_4_nonce_reuse.tj
+#
+# THE STORY
+#   DSA and ECDSA need a fresh random number k (the "nonce") for EVERY
+#   signature.  Sony's PlayStation 3 used the same k for every game it signed
+#   (shown at 27C3, 2010), and in 2013 a broken Android random generator made
+#   Bitcoin wallets repeat k.  In both cases the private key fell out with
+#   two lines of algebra.  This lab does exactly that.
+#
+# THE MATHS (all mod q)
+#   sign:   r = (g^k mod p) mod q        s = k^-1 (h + x r)
+#   Two signatures with the same k have the same r, and
+#           s1 - s2 = k^-1 (h1 - h2)  ->  k = (h1 - h2) / (s1 - s2)
+#           x = (s1 k - h1) / r
+#
+# THE FIX
+#   Make k from the key and the message (RFC 6979 "deterministic nonces",
+#   used by Ed25519 too), so it can never repeat for different messages and
+#   never depends on a broken random generator.  We use a simple version:
+#   k = sha256(x || h) mod q.  (Real RFC 6979 uses HMAC-DRBG.)
+#   Note: even a nonce that is only a little biased can leak the key, with a
+#   lattice attack (see lab 2.5, and "TPM-Fail" / "Minerva", 2019-2020).
+#
+# The group is DSA-style: p is 256 bits, q is a 128-bit prime dividing p - 1,
+# and g has order q.  Real DSA uses p >= 2048 bits, or an elliptic curve.
+
+use sha256
+
+# ---- the group ---------------------------------------------------------------
+function group_p() -> big
+    return 87253819805937352532256826222162491255362373041433415776943657519282038129049
+
+function group_q() -> big
+    return 303737054768380178555278224994654114139
+
+function group_g() -> big
+    return 82668602236921080063890572119255915923215877126840122016777355335143704752111
+
+# a mod q, always in 0 .. q-1 (Torjane's % keeps the sign of a, like C)
+# (Each function that divides checks its divisor first: the SEC001 rule.)
+function modq(a: big) -> big
+    q = group_q()
+    if q == 0
+        return 0
+    return ((a % q) + q) % q
+
+# ---- hashing a message to a number mod q -------------------------------------
+function bytes_to_big(b: bytes[32], count: int) -> big
+    requires 0 <= count and count <= 32
+    v: big = 0
+    loop(i in 0 ..< count)
+        v = v * 256 + ((b[i] as int) as big)
+    return v
+
+function hash_message(msg: bytes[64], n: int) -> big
+    requires 0 <= n and n <= 55
+    digest = [0 as u8; 32]
+    sha256_bytes(msg, n, digest)
+    return modq(bytes_to_big(digest, 32))
+
+# ---- signing and verifying ---------------------------------------------------
+# The signature is (r, s), returned in out[0] and out[1].
+function sign(x: big, k: big, h: big, out: [big; 2])
+    q = group_q()
+    if q == 0
+        return
+    r = powmod(group_g(), k, group_p()) % q
+    s = modq(invmod(k, q) * (h + x * r))
+    out[0] = r
+    out[1] = s
+
+function verify(y: big, h: big, r: big, s: big) -> bool
+    q = group_q()
+    p = group_p()
+    if q == 0 or p == 0 or r <= 0 or r >= q or s <= 0 or s >= q
+        return false
+    w = invmod(s, q)
+    v = (powmod(group_g(), modq(h * w), p) * powmod(y, modq(r * w), p)) % p
+    return v % q == r
+
+# ---- the attack: two signatures with the same r --------------------------------
+# Returns the private key x (or 0 if the two signatures cannot be combined).
+function recover_key(h1: big, s1: big, h2: big, s2: big, r: big) -> big
+    q = group_q()
+    ds = modq(s1 - s2)
+    if ds == 0 or r == 0
+        return 0
+    k = modq((h1 - h2) * invmod(ds, q))
+    return modq((s1 * k - h1) * invmod(r, q))
+
+# ---- the fix: a deterministic nonce -----------------------------------------
+function deterministic_k(x: big, h: big) -> big
+    data = [0 as u8; 64]
+    a = x
+    b = h
+    loop(i in 0 ..< 16)                               # 16 bytes of x, then 16 of h
+        data[15 - i] = ((a % 256) as int) as u8
+        data[31 - i] = ((b % 256) as int) as u8
+        a = a / 256
+        b = b / 256
+    digest = [0 as u8; 32]
+    sha256_bytes(data, 32, digest)
+    k = modq(bytes_to_big(digest, 32))
+    if k == 0
+        return 1
+    return k
+
+# ---- main ------------------------------------------------------------------
+x: big = 3455969377853197007385141301933594104     # the signer's private key
+y = powmod(group_g(), x, group_p())               # the public key
+k: big = 123456789123456789                        # the SAME nonce, used twice
+
+msg1: bytes[64] = "pay 10 coins to alice"
+msg2: bytes[64] = "pay 25 coins to bob"
+h1 = hash_message(msg1, 21)
+h2 = hash_message(msg2, 19)
+sig1 = [0 as big; 2]
+sig2 = [0 as big; 2]
+sign(x, k, h1, sig1)
+sign(x, k, h2, sig2)
+print "signature 1 valid: " + str(verify(y, h1, sig1[0], sig1[1]))
+print "signature 2 valid: " + str(verify(y, h2, sig2[0], sig2[1]))
+print "same r in both?    " + str(sig1[0] == sig2[0]) + "   <- the warning sign"
+
+stolen = recover_key(h1, sig1[1], h2, sig2[1], sig1[0])
+print "recovered key:     " + str(stolen)
+print "it is the real key: " + str(powmod(group_g(), stolen, group_p()) == y)
+
+forged = [0 as big; 2]
+evil: bytes[64] = "pay 9999 coins to mallory"
+h3 = hash_message(evil, 25)
+sign(stolen, 42, h3, forged)
+print "forged signature on \"pay 9999 coins to mallory\" valid: " + str(verify(y, h3, forged[0], forged[1]))
+
+# ---- tests -----------------------------------------------------------------
+test "g really has order q (so the group is right)"
+    expect powmod(group_g(), group_q(), group_p()) is 1
+    expect group_g() is not 1
+
+test "a repeated nonce reveals the key"
+    x: big = 98765432109876543210
+    m1: bytes[64] = "first"
+    m2: bytes[64] = "second"
+    h1 = hash_message(m1, 5)
+    h2 = hash_message(m2, 6)
+    a = [0 as big; 2]
+    b = [0 as big; 2]
+    sign(x, 777, h1, a)
+    sign(x, 777, h2, b)
+    expect recover_key(h1, a[1], h2, b[1], a[0]) is x
+
+test "deterministic nonces differ per message, and the attack fails"
+    x: big = 98765432109876543210
+    y = powmod(group_g(), x, group_p())
+    m1: bytes[64] = "first"
+    m2: bytes[64] = "second"
+    h1 = hash_message(m1, 5)
+    h2 = hash_message(m2, 6)
+    a = [0 as big; 2]
+    b = [0 as big; 2]
+    sign(x, deterministic_k(x, h1), h1, a)
+    sign(x, deterministic_k(x, h2), h2, b)
+    expect verify(y, h1, a[0], a[1]) and verify(y, h2, b[0], b[1])
+    expect a[0] is not b[0]
+    expect recover_key(h1, a[1], h2, b[1], a[0]) is not x

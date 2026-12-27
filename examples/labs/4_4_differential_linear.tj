@@ -1,0 +1,218 @@
+# torjane 2
+# Lab 4.4 - Differential and linear cryptanalysis of the toy SPN (lab 4.1)
+#
+#   python -m minicomp run  examples/labs/4_4_differential_linear.tj
+#   python -m minicomp test examples/labs/4_4_differential_linear.tj
+#
+# THE STORY
+#   The two great statistical attacks on block ciphers, on Heys' 16-bit,
+#   4-round SPN (the cipher from lab 4.1; same S-box, permutation and keys).
+#   Both recover 8 bits of the LAST round key without knowing the others.
+#
+#   DIFFERENTIAL (Biham and Shamir, 1990): look at PAIRS of plaintexts with a
+#   fixed xor difference.  The S-box's "difference table" (DDT) shows some
+#   output differences happen far more often than 1/16.  Chain them through
+#   3 rounds:  input difference 0B00  ->  round-4 input difference 0606, with
+#   probability 27/1024 (Heys' tutorial).  For each guess of the 8 key bits,
+#   undo the last S-boxes on every pair and count how often 0606 appears:
+#   the right guess stands out.  (DES was designed in the 1970s to resist this.)
+#
+#   LINEAR (Matsui, 1993): find xor-sums of input and output bits that are
+#   equal more (or less) often than half the time.  The "linear approximation
+#   table" (LAT) gives the S-box biases; Heys chains them to
+#       P5 xor P7 xor P8 xor U6 xor U8 xor U14 xor U16 = 0   with bias 1/32
+#   (bits counted 1..16 from the left; U = input to the last S-boxes).
+#   Count over ~8000 known plaintexts: the right key guess shows the bias.
+#   (Matsui broke full DES this way in 1994, with 2^43 known plaintexts.)
+#
+# THE FIX
+#   S-boxes with small DDT and LAT entries (AES's S-box: at most 4/256 and
+#   bias 2^-3 per S-box) and enough rounds that every 3-round trail has
+#   probability below 2^-128.  AES has 10 rounds; the best trails die after 4.
+
+# ---- the cipher, written with tables so the VM is quick -------------------------
+function sbox(x: int) -> int
+    requires 0 <= x and x < 16
+    s: [int; 16] = [14, 4, 13, 1, 2, 15, 11, 8, 3, 10, 6, 12, 5, 9, 0, 7]
+    return s[x]
+
+# One table for each of the 4 nibbles: where its 4 bits go after substitution
+# AND permutation.  Then a round is just 4 lookups and 3 ors.
+# t[64 ..< 128] are the same for the last round, which has no permutation.
+function make_round_tables(t: [int; 128])
+    loop(i in 0 ..< 4)
+        loop(x in 0 ..< 16)
+            w = sbox(x) << (4 * (3 - i))              # the substituted nibble in place
+            out = 0
+            loop(b in 0 ..< 16)                       # then the bit permutation
+                bit = (w >> (15 - b)) & 1
+                j = (b % 4) * 4 + b / 4
+                out = out | (bit << (15 - j))
+            t[16 * i + x] = out
+            t[64 + 16 * i + x] = w
+
+function encrypt(p: int, k: [int; 5], t: [int; 128]) -> int
+    requires 0 <= p and p < 65536
+    x = p xor k[0]                                    # all values stay below 65536
+    x = t[x >> 12] | t[16 + ((x >> 8) & 15)] | t[32 + ((x >> 4) & 15)] | t[48 + (x & 15)]
+    x = x xor k[1]
+    x = t[x >> 12] | t[16 + ((x >> 8) & 15)] | t[32 + ((x >> 4) & 15)] | t[48 + (x & 15)]
+    x = x xor k[2]
+    x = t[x >> 12] | t[16 + ((x >> 8) & 15)] | t[32 + ((x >> 4) & 15)] | t[48 + (x & 15)]
+    x = x xor k[3]                                    # round 4: S-boxes, no permutation
+    x = t[64 + (x >> 12)] | t[80 + ((x >> 8) & 15)] | t[96 + ((x >> 4) & 15)] | t[112 + (x & 15)]
+    return x xor k[4]
+
+# ---- the S-box tables -------------------------------------------------------------
+# ddt[16 * dx + dy] = how many x give  S(x) xor S(x xor dx) = dy   (of 16)
+function make_ddt(ddt: [int; 256])
+    loop(i in 0 ..< 256)
+        ddt[i] = 0
+    loop(dx in 0 ..< 16)
+        loop(x in 0 ..< 16)
+            dy = sbox(x) xor sbox(x xor dx)
+            ddt[16 * dx + dy] = ddt[16 * dx + dy] + 1
+
+function parity4(x: int) -> int
+    requires 0 <= x and x < 16
+    return ((x >> 3) xor (x >> 2) xor (x >> 1) xor x) & 1
+
+# lat[16 * a + b] = (how many x have  a.x = b.S(x)) - 8.   0 = no bias.
+function make_lat(lat: [int; 256])
+    loop(a in 0 ..< 16)
+        loop(b in 0 ..< 16)
+            count = 0
+            loop(x in 0 ..< 16)
+                if parity4(a & x) == parity4(b & sbox(x))
+                    count = count + 1
+            lat[16 * a + b] = count - 8
+
+# ---- randomness (xorshift, NOT cryptographic) ---------------------------------
+function next_random(state: [u64; 1]) -> u64
+    x = state[0]
+    x = x xor (x << 13)
+    x = x xor (x >> 7)
+    x = x xor (x << 17)
+    state[0] = x
+    return x
+
+# The 8 key bits we attack sit in nibbles 2 and 4: guess g = (k2 << 4) | k4.
+function as_key_bits(g: int) -> int
+    requires 0 <= g and g < 256
+    return ((g >> 4) << 8) | (g & 15)
+
+# ---- the differential attack --------------------------------------------------
+function differential_attack(k: [int; 5], t: [int; 128], pairs: int, seed: u64) -> int
+    rng = [seed; 1]
+    counts = [0; 256]
+    si: [int; 16] = [14, 3, 4, 8, 1, 12, 10, 15, 7, 13, 9, 6, 11, 2, 0, 5]   # inverse S-box
+    loop(pairs times)
+        p = (next_random(rng) & 0xffff) as int
+        c1 = encrypt(p, k, t)
+        c2 = encrypt(p xor 0x0b00, k, t)
+        if (c1 xor c2) & 0xf0f0 == 0                  # "right pair" filter: other nibbles equal
+            loop(g in 0 ..< 256)
+                k2 = g >> 4
+                k4 = g & 15
+                d2 = si[((c1 >> 8) & 15) xor k2] xor si[((c2 >> 8) & 15) xor k2]
+                d4 = si[(c1 & 15) xor k4] xor si[(c2 & 15) xor k4]
+                if d2 == 6 and d4 == 6
+                    counts[g] = counts[g] + 1
+    best = 0
+    loop(g in 1 ..< 256)
+        if counts[g] > counts[best]
+            best = g
+    return as_key_bits(best)
+
+# ---- the linear attack --------------------------------------------------------
+# First sort the known texts into 512 buckets (8 ciphertext bits, 1 plaintext
+# parity), then test all 256 guesses on the buckets: 256 x 256 steps instead
+# of 256 x 8000.
+function linear_attack(k: [int; 5], t: [int; 128], texts: int, seed: u64) -> int
+    rng = [seed; 1]
+    bucket = [0; 512]
+    si: [int; 16] = [14, 3, 4, 8, 1, 12, 10, 15, 7, 13, 9, 6, 11, 2, 0, 5]   # inverse S-box
+    loop(texts times)
+        p = (next_random(rng) & 0xffff) as int
+        c = encrypt(p, k, t)
+        cb = (((c >> 8) & 15) << 4) | (c & 15)
+        par = ((p >> 11) xor (p >> 9) xor (p >> 8)) & 1        # P5 xor P7 xor P8
+        bucket[2 * cb + par] = bucket[2 * cb + par] + 1
+    # half[16 * key + c] = the two U bits we need from one nibble c of the
+    # ciphertext under a key guess (U6 xor U8, or U14 xor U16 - same bits).
+    half = [0; 256]
+    loop(key in 0 ..< 16)
+        loop(c in 0 ..< 16)
+            u = si[c xor key]
+            half[16 * key + c] = ((u >> 2) xor u) & 1
+    best = 0
+    best_bias = -1
+    loop(g in 0 ..< 256)
+        agree = 0
+        k2 = 16 * (g >> 4)
+        k4 = 16 * (g & 15)
+        loop(c2 in 0 ..< 16)
+            u2 = half[k2 + c2]
+            loop(c4 in 0 ..< 16)
+                agree = agree + bucket[32 * c2 + 2 * c4 + (u2 xor half[k4 + c4])]
+        bias = 2 * agree - texts
+        if bias < 0
+            bias = 0 - bias
+        if bias > best_bias
+            best_bias = bias
+            best = g
+    return as_key_bits(best)
+
+# ---- main -------------------------------------------------------------------
+t = [0; 128]
+make_round_tables(t)
+ddt = [0; 256]
+lat = [0; 256]
+make_ddt(ddt)
+make_lat(lat)
+row = ""
+loop(dy in 0 ..< 16)
+    row = row + str(ddt[16 * 11 + dy]) + " "
+print "DDT row for input difference B: " + row + "  (8 of 16 give output difference 2)"
+print "LAT entry (input mask B, output mask 4): " + str(lat[16 * 11 + 4]) + " of 8  -> bias 4/16"
+
+k: [int; 5] = [0x3a94, 0xd63f, 0x1b2c, 0x8f47, 0x6e05]
+print "the 8 attacked bits of the last round key: " + hex((k[4] & 0x0f0f) as u32)
+print "differential attack, 1000 chosen pairs:    " + hex(differential_attack(k, t, 1000, 77) as u32)
+print "linear attack, 8000 known plaintexts:      " + hex(linear_attack(k, t, 8000, 77) as u32)
+
+# ---- tests ------------------------------------------------------------------
+test "the table version is the same cipher as lab 4.1"
+    t = [0; 128]
+    make_round_tables(t)
+    k: [int; 5] = [0x3a94, 0xd63f, 0x1b2c, 0x8f47, 0x6e05]
+    expect encrypt(0x26b7, k, t) is 0x51bb             # lab 4.1 prints this pair
+
+test "difference and linear tables match Heys' tutorial"
+    si: [int; 16] = [14, 3, 4, 8, 1, 12, 10, 15, 7, 13, 9, 6, 11, 2, 0, 5]
+    loop(x in 0 ..< 16)
+        expect si[sbox(x)] is x                        # the inverse table used by the attacks
+    ddt = [0; 256]
+    lat = [0; 256]
+    make_ddt(ddt)
+    make_lat(lat)
+    expect ddt[16 * 11 + 2] is 8
+    expect ddt[0] is 16
+    expect lat[16 * 11 + 4] is 4
+    expect lat[0] is 8
+    sum = 0
+    loop(dy in 0 ..< 16)
+        sum = sum + ddt[16 * 6 + dy]
+    expect sum is 16
+
+test "the differential attack finds the 8 key bits for another key"
+    t = [0; 128]
+    make_round_tables(t)
+    k: [int; 5] = [0x1111, 0xabcd, 0x7777, 0x2468, 0xc3a5]
+    expect differential_attack(k, t, 1000, 5) is 0x0305
+
+test "the linear attack finds them too"
+    t = [0; 128]
+    make_round_tables(t)
+    k: [int; 5] = [0x1111, 0xabcd, 0x7777, 0x2468, 0xc3a5]
+    expect linear_attack(k, t, 8000, 5) is 0x0305

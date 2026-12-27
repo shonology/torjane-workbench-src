@@ -1,0 +1,77 @@
+# torjane 2
+# bits_lab.tj - bit slices, size units, test blocks and an experiment.
+#
+#   python -m minicomp run        examples/tj2/bits_lab.tj
+#   python -m minicomp test       examples/tj2/bits_lab.tj
+#   python -m minicomp experiment examples/tj2/bits_lab.tj
+
+# ---- 1. Bit slices ------------------------------------------------------
+# x.byte[k] is byte k (byte 0 is the lowest), x.bit[i] is one bit and
+# x.bits[a..b] is bits a to b, both included - the same notation as slides.
+function to_bytes_be(w: u32, out: bytes[4])
+    out[0] = w.byte[3]                 # big-endian: most significant byte first
+    out[1] = w.byte[2]
+    out[2] = w.byte[1]
+    out[3] = w.byte[0]
+
+function parity(x: u32) -> u32
+    p: u32 = 0
+    loop(i in 0 ..< 32)
+        p = p xor x.bit[i]
+    return p
+
+# ---- 2. Size units ------------------------------------------------------
+# Sizes are counted in bytes: 128 bits is 16, so a 128-bit key is bytes[128 bits].
+function count_zero_bytes(key: bytes[128 bits]) -> int
+    zeros = 0
+    loop(each b in key)
+        if b is 0
+            zeros = zeros + 1
+    return zeros
+
+# ---- 3. A leaky compare, instrumented ------------------------------------
+# Returns how many rounds the loop ran: that is what an attacker's stopwatch sees.
+function rounds_leaky(pw: bytes[8], guess: bytes[8]) -> int
+    rounds = 0
+    loop(i in 0 ..< 8)
+        rounds = rounds + 1
+        if pw[i] is not guess[i]
+            stop
+    return rounds
+
+# ---- main ---------------------------------------------------------------
+w: u32 = 0xdeadbeef
+print "byte 0 = " + hex(w.byte[0]) + ", byte 3 = " + hex(w.byte[3])
+print "bits 4..11 = " + hex(w.bits[4..11])
+print "parity = " + str(parity(w))
+
+# ---- tests (python -m minicomp test) -------------------------------------
+test "big-endian bytes"
+    out: bytes[4] = [0; 4]
+    to_bytes_be(0x01020304, out)
+    expect out[0] is 1 and out[3] is 4
+
+test "a slice and its pieces agree"
+    w: u32 = 0xcafe1234
+    expect w.bits[0..7] is w.byte[0] as u32
+    expect w.bits[8..15] is w.byte[1] as u32
+
+test "parity of a single bit"
+    expect parity(0x80000000) is 1
+    expect parity(0x3) is 0
+
+test "128 bits is 16 bytes"
+    key: bytes[128 bits] = [0; 16 bytes]
+    expect len(key) is 16
+    expect count_zero_bytes(key) is 16
+
+# ---- experiment (python -m minicomp experiment) ---------------------------
+# The more leading bytes of the guess are right, the longer the leaky compare
+# runs.  The chart is a straight staircase: that is the timing leak.
+experiment "rounds of the leaky compare vs correct leading bytes"
+    pw: bytes[8] = [104, 117, 110, 116, 101, 114, 50, 0]
+    loop(correct from 0 to 7)
+        guess: bytes[8] = [0; 8]
+        loop(i in 0 ..< correct)
+            guess[i] = pw[i]
+        plot "rounds", correct, rounds_leaky(pw, guess)

@@ -1,0 +1,124 @@
+# torjane 2
+# Lab 2.5 - Lattice reduction: break a toy NTRU-style cipher in 2 dimensions
+#
+#   python -m minicomp run  examples/labs/2_5_lattice_reduction.tj
+#   python -m minicomp test examples/labs/2_5_lattice_reduction.tj
+#
+# THE STORY
+#   A LATTICE is every integer combination  x*v1 + y*v2  of some basis vectors.
+#   The same lattice has good bases (short, nearly at right angles) and bad
+#   ones (long, nearly parallel).  "Lattice reduction" turns a bad basis into
+#   a good one.  In 2 dimensions Gauss's (Lagrange's) method finds the very
+#   SHORTEST vector.  LLL (1982) and BKZ do the same job, approximately, in
+#   hundreds of dimensions, and they are the main tools against ML-KEM,
+#   ML-DSA and NTRU.  Their cost explodes with the dimension: that is why
+#   those schemes use 512+ dimensions.
+#
+#   The toy cipher (from Hoffstein, Pipher and Silverman's textbook, the
+#   1-dimensional ancestor of NTRU):
+#     private: small f and g (about sqrt(q/2))      public: h = g / f  mod q
+#     encrypt m:   e = r*h + m  mod q   (r random and small)
+#     decrypt:     a = f*e mod q   (a = r*g + f*m, small enough not to wrap)
+#                  m = a / f  mod g
+#   The attack: (f, g) is a very short vector in the lattice spanned by
+#   (1, h) and (0, q), because  f*(1, h) - k*(0, q) = (f, g)  for some k.
+#   Gauss reduction finds it in a few dozen steps.
+
+# ---- small helpers for 'big' ---------------------------------------------------
+function floor_div(a: big, b: big) -> big           # rounds down, also for a < 0
+    requires b > 0
+    q = a / b
+    if a % b != 0 and a < 0
+        q = q - 1
+    return q
+
+function round_div(a: big, b: big) -> big           # nearest integer to a / b
+    requires b > 0
+    return floor_div(2 * a + b, 2 * b)
+
+function modp(a: big, m: big) -> big                # always 0 .. m-1
+    requires m > 0
+    return ((a % m) + m) % m
+
+# ---- Gauss (Lagrange) reduction of a 2D basis ------------------------------------
+# v holds the basis: (v[0], v[1]) and (v[2], v[3]).  Afterwards (v[0], v[1])
+# is a shortest non-zero vector of the lattice.  Returns the number of steps.
+function gauss_reduce(v: [big; 4]) -> int
+    steps = 0
+    loop(1000 times)
+        n1 = v[0] * v[0] + v[1] * v[1]
+        n2 = v[2] * v[2] + v[3] * v[3]
+        if n2 < n1                                  # keep the shorter vector first
+            t0 = v[0]
+            t1 = v[1]
+            v[0] = v[2]
+            v[1] = v[3]
+            v[2] = t0
+            v[3] = t1
+            n1 = n2
+        if n1 == 0
+            return steps
+        dot = v[0] * v[2] + v[1] * v[3]
+        m = round_div(dot, n1)                      # how much of v1 is "inside" v2
+        if m == 0
+            return steps                            # nothing left to remove: done
+        v[2] = v[2] - m * v[0]
+        v[3] = v[3] - m * v[1]
+        steps = steps + 1
+    return steps
+
+# ---- the toy cipher ---------------------------------------------------------
+function encrypt(h: big, q: big, m: big, r: big) -> big
+    requires q > 0
+    return modp(r * h + m, q)
+
+function decrypt(f: big, g: big, q: big, e: big) -> big
+    requires q > 0 and g > 0
+    a = modp(f * e, q)
+    return modp(a * invmod(modp(f, g), g), g)
+
+# ---- main -------------------------------------------------------------------
+q: big = 1121145778275231181411501651000
+h: big = 142058088030097572724662424488                      # public key
+e: big = 184002973004931160936696875168                      # an intercepted ciphertext
+
+print "public key h = " + str(h) + "  (mod q, " + str(bitlen(q)) + " bits)"
+v = [0 as big; 4]
+v[0] = 1
+v[1] = h
+v[2] = 0
+v[3] = q
+print "bad basis:  (1, h) and (0, q)  - both about 2^" + str(bitlen(q))
+steps = gauss_reduce(v)
+f = v[0]
+g = v[1]
+if f < 0                                            # -(f, g) is just as short
+    f = 0 - f
+    g = 0 - g
+print "after " + str(steps) + " Gauss steps, shortest vector: (" + str(f) + ", " + str(g) + ")"
+print "  it is a private key:  h * f mod q = g ? " + str(modp(h * f, q) == g)
+print "decrypting the intercepted message without the real key: m = " + str(decrypt(f, g, q, e))
+
+# ---- tests -------------------------------------------------------------------
+test "rounding helpers"
+    expect floor_div(-7, 2) is -4 and floor_div(7, 2) is 3
+    expect round_div(7, 2) is 4 and round_div(-7, 2) is -3 and round_div(5, 3) is 2
+
+test "Gauss reduction of a small textbook basis"
+    v: [big; 4] = [66586820, 65354729, 6513996, 6393464]   # a long, nearly parallel basis
+    expect gauss_reduce(v) > 0
+    expect (v[0] is 2280 and v[1] is -1001) or (v[0] is -2280 and v[1] is 1001)
+
+test "the cipher works, and the attack recovers the real private key"
+    q: big = 1121145778275231181411501651000
+    f: big = 54364196807761
+    g: big = 555914517578368
+    h = modp(invmod(f, q) * g, q)
+    e = encrypt(h, q, 328081237461496, 241727233806069)
+    expect decrypt(f, g, q, e) is 328081237461496
+    v = [0 as big; 4]
+    v[0] = 1
+    v[1] = h
+    v[3] = q
+    expect gauss_reduce(v) > 0
+    expect (v[0] is f and v[1] is g) or (v[0] is 0 - f and v[1] is 0 - g)

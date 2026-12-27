@@ -1,0 +1,131 @@
+# torjane 2: contracts_lab.tj - overflow_lab.tj again, this time protected by CONTRACTS.
+#
+# Torjane borrows "design by contract" (Eiffel, Dafny, and Anthropic's
+# Rattle) with three keywords:
+#
+#   requires <cond>   before the body: what the CALLER must guarantee.
+#                     If it fails, the error blames the call site.
+#   ensures  <cond>   at every return: what the FUNCTION promises.
+#                     Inside it, 'result' is the value being returned.
+#   assert   <cond>;  anywhere: "this must be true here", with an optional
+#                     message:  assert n <= 16, "input too long";
+#
+# Each one compiles to   <condition>  CHECK "message"   in the bytecode, and
+# to mc_check()/mc_require() in the C backend, so a broken promise stops the
+# program with a clear error instead of silently corrupting memory.
+#
+# The same simulated C stack frame as overflow_lab.tj:
+#     offset  0..15  input_buf    16  authenticated    24..39  stored_pw
+#
+# Run:    python -m minicomp run    examples/contracts_lab.tj
+# Study:  python -m minicomp disasm examples/contracts_lab.tj   (look for CHECK)
+# Check:  python -m minicomp check  examples/contracts_lab.tj   (no SEC013 now)
+
+# The buffer inside the frame is 16 bytes long.  (A named constant would be
+# nicer; Torjane has no 'const' yet, so the number is repeated below.)
+
+# ------------------------------------------------------------ helpers
+function store_password(mem: bytes[64])
+    mem[24] = 0x68; mem[25] = 0x75; mem[26] = 0x6e; mem[27] = 0x74    # h u n t
+    mem[28] = 0x65; mem[29] = 0x72; mem[30] = 0x32                    # e r 2
+
+
+# Echo bytes back to a client.  The contract says ONLY the public 16-byte
+# buffer may ever be read, so the Heartbleed over-read cannot happen.
+function dump(mem: bytes[64], start: int, count: int) -> string
+    requires start >= 0 and count >= 0
+    requires start + count <= 16          # never read past input_buf
+
+    out = ""
+    i = 0
+    loop(while i < count)
+        out = out + hex(mem[start + i]) + " "
+        i = i + 1
+
+    return out
+
+
+# ------------------------------------------------------------ Part 1: overflow
+# The vulnerable copy from overflow_lab.tj, unchanged in its body.  The ONLY
+# difference is the contract: the caller must prove the input fits.
+function contract_copy(mem: bytes[64], input: bytes[32], n: int)
+    requires n >= 0
+    requires n <= 16                      # the fix, written as a rule
+    ensures mem[16] == 0                  # promise: 'authenticated' was not touched
+
+    i = 0
+    loop(while i < n)
+        mem[i] = input[i]
+        i = i + 1
+
+
+
+# Constant-time comparison (from Part 3 of overflow_lab), with contracts.
+function ct_equal(a: bytes[64], n: int) -> bool
+    requires n == 7                       # the stored password is 7 bytes
+
+    diff: u8 = 0
+    i = 0
+    loop(while i < n)
+        diff = diff | (a[i] ^ a[24 + i])  # no early exit: same time for every guess
+        i = i + 1
+
+    return diff == 0
+
+
+function login(mem: bytes[64], input: bytes[32], n: int) -> bool
+    ensures result == (mem[16] == 1)      # the answer always matches the flag
+
+    mem[16] = 0
+    contract_copy(mem, input, n)
+    if n == 7
+        if ct_equal(mem, n)
+            mem[16] = 1
+
+
+    return mem[16] == 1
+
+
+# ensures with 'result': a tiny function whose promise is easy to read.
+function abs_diff(a: int, b: int) -> int
+    ensures result >= 0
+    ensures result == a - b or result == b - a
+
+    if a > b
+        return a - b
+
+    return b - a
+
+
+# ------------------------------------------------------------ main
+mem = [0 as u8; 64]
+store_password(mem)
+
+print("=== Part 1: logins that respect the contract ===")
+good = [0 as u8; 32]
+good[0] = 0x68; good[1] = 0x75; good[2] = 0x6e; good[3] = 0x74
+good[4] = 0x65; good[5] = 0x72; good[6] = 0x32                        # "hunter2"
+print("login with 'hunter2':        access granted = " + str(login(mem, good, 7)))
+
+wrong = [0x41 as u8; 32]                                               # "AAAAAAA"
+print("login with 'AAAAAAA':        access granted = " + str(login(mem, wrong, 7)))
+
+print("")
+print("=== Part 2: the echo service can only show the public buffer ===")
+print("echo 4 bytes:  " + dump(mem, 0, 4))
+# dump(mem, 0, 40) would now stop with:  requires failed in 'dump': start + count <= 16
+
+print("")
+print("=== Part 3: ensures and assert ===")
+d = abs_diff(3, 10)
+assert d == 7, "abs_diff(3, 10) should be 7"
+print("abs_diff(3, 10) = " + str(d) + "   (ensures result >= 0 was checked)")
+
+print("")
+print("=== Part 4: the overflow attack from overflow_lab.tj ===")
+attack = [0x41 as u8; 32]
+attack[16] = 0x01                      # byte 17 would land on 'authenticated'
+print("sending 17 bytes into the 16-byte buffer ...")
+# The contract stops it BEFORE a single byte is copied:
+print("access granted = " + str(login(mem, attack, 17)))
+print("(this line is never reached)")

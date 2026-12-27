@@ -1,0 +1,191 @@
+# torjane 2
+# lib/aes.tj - the AES S-box, computed from its maths.          use aes
+#
+# Most code reads the S-box from a 256-byte table.  A table read at a SECRET
+# position leaks through the CPU cache (SEC015; the "AES T-table" attacks).
+# Here every value is computed instead, with no table and no branch, so the
+# 'secret' checker can prove these functions are constant time.
+#
+# The maths (FIPS 197, section 5.1.1):
+#   bytes are polynomials over GF(2), multiplied modulo x^8 + x^4 + x^3 + x + 1
+#   S(x) = affine(x^-1),   affine(b) = b xor b<<<1 xor b<<<2 xor b<<<3 xor b<<<4 xor 0x63
+
+# Multiply by x: shift left, and reduce by 0x1b if a bit fell off the top.
+function xtime(secret a: u8) -> u8
+    top = (a >> 7) & 1
+    return (a << 1) xor (0 - top) & 0x1b            # 0 - 1 = 0xff: a mask, not an 'if'
+
+# Multiply two bytes in GF(2^8), always 8 rounds.
+function gf256_mul(secret a: u8, secret b: u8) -> u8
+    p: u8 = 0
+    loop(8 times)
+        p = p xor (a & (0 - (b & 1)))               # add a if the low bit of b is 1
+        a = xtime(a)
+        b = b >> 1
+    return p
+
+# The inverse in GF(2^8): a^254 = a^-1 (and 0 stays 0).  A fixed chain of
+# 7 squarings and 7 multiplications: a^(2 + 4 + 8 + ... + 128) = a^254.
+function gf256_inv(secret a: u8) -> u8
+    r: u8 = 1
+    s = a
+    loop(7 times)
+        s = gf256_mul(s, s)
+        r = gf256_mul(r, s)
+    return r
+
+function aes_sbox(secret x: u8) -> u8
+    b = gf256_inv(x)
+    return b xor (b <<< 1) xor (b <<< 2) xor (b <<< 3) xor (b <<< 4) xor 0x63
+
+function aes_inv_sbox(secret y: u8) -> u8
+    b = (y <<< 1) xor (y <<< 3) xor (y <<< 6) xor 0x05
+    return gf256_inv(b)
+
+# Fill a table with the S-box (for labs that WANT the leaky table version).
+function aes_sbox_table(t: bytes[256])
+    loop(i in 0 ..< 256)
+        t[i] = aes_sbox(i as u8)
+
+function aes_inv_sbox_table(t: bytes[256])
+    loop(i in 0 ..< 256)
+        t[i] = aes_inv_sbox(i as u8)
+
+# ---- AES-128, one block at a time (FIPS 197) ----------------------------------
+# FAST, TABLE version for the labs: it reads the S-box from a table at positions
+# that depend on the key, so it LEAKS through the cache (lab 3.2 shows how).
+# Make the tables once with aes_sbox_table / aes_inv_sbox_table.
+# The 16-byte state is stored column by column: s[4 * column + row].
+
+function aes_sub_bytes(s: bytes[16], sbox: bytes[256])
+    loop(i in 0 ..< 16)
+        s[i] = sbox[s[i]]
+
+# Row r moves r places to the left.
+function aes_shift_rows(s: bytes[16])
+    t = s                                           # 'let' style copy of the array
+    loop(c in 0 ..< 4)
+        loop(r in 0 ..< 4)
+            s[4 * c + r] = t[4 * ((c + r) % 4) + r]
+
+function aes_inv_shift_rows(s: bytes[16])
+    t = s
+    loop(c in 0 ..< 4)
+        loop(r in 0 ..< 4)
+            s[4 * ((c + r) % 4) + r] = t[4 * c + r]
+
+# Each column times the matrix [2 3 1 1; 1 2 3 1; 1 1 2 3; 3 1 1 2] in GF(2^8).
+function aes_mix_columns(s: bytes[16])
+    loop(c in 0 ..< 4)
+        a0 = s[4 * c]
+        a1 = s[4 * c + 1]
+        a2 = s[4 * c + 2]
+        a3 = s[4 * c + 3]
+        all = a0 xor a1 xor a2 xor a3
+        s[4 * c] = a0 xor all xor xtime(a0 xor a1)
+        s[4 * c + 1] = a1 xor all xor xtime(a1 xor a2)
+        s[4 * c + 2] = a2 xor all xor xtime(a2 xor a3)
+        s[4 * c + 3] = a3 xor all xor xtime(a3 xor a0)
+
+# The inverse matrix [14 11 13 9; ...]: first a small "pre-mix", then mix_columns.
+function aes_inv_mix_columns(s: bytes[16])
+    loop(c in 0 ..< 4)
+        u = xtime(xtime(s[4 * c] xor s[4 * c + 2]))
+        v = xtime(xtime(s[4 * c + 1] xor s[4 * c + 3]))
+        s[4 * c] = s[4 * c] xor u
+        s[4 * c + 1] = s[4 * c + 1] xor v
+        s[4 * c + 2] = s[4 * c + 2] xor u
+        s[4 * c + 3] = s[4 * c + 3] xor v
+    aes_mix_columns(s)
+
+function aes_add_round_key(s: bytes[16], rk: bytes[176], round: int)
+    requires 0 <= round and round <= 10
+    loop(i in 0 ..< 16)
+        s[i] = s[i] xor rk[16 * round + i]
+
+# The key schedule: 11 round keys of 16 bytes from one 16-byte key.
+function aes128_expand_key(key: bytes[16], sbox: bytes[256], rk: bytes[176])
+    loop(i in 0 ..< 16)
+        rk[i] = key[i]
+    rcon: u8 = 1
+    loop(i from 4 to 43)                            # word i = bytes 4i .. 4i+3
+        t = [0 as u8; 4]
+        loop(j in 0 ..< 4)
+            t[j] = rk[4 * (i - 1) + j]
+        if i % 4 == 0                               # RotWord, SubWord, Rcon
+            first = t[0]
+            t[0] = sbox[t[1]] xor rcon
+            t[1] = sbox[t[2]]
+            t[2] = sbox[t[3]]
+            t[3] = sbox[first]
+            rcon = xtime(rcon)
+        loop(j in 0 ..< 4)
+            rk[4 * i + j] = rk[4 * (i - 4) + j] xor t[j]
+
+# Encrypt the 16 bytes in 'block' in place.
+function aes128_encrypt(rk: bytes[176], sbox: bytes[256], block: bytes[16])
+    aes_add_round_key(block, rk, 0)
+    loop(round from 1 to 9)
+        aes_sub_bytes(block, sbox)
+        aes_shift_rows(block)
+        aes_mix_columns(block)
+        aes_add_round_key(block, rk, round)
+    aes_sub_bytes(block, sbox)
+    aes_shift_rows(block)
+    aes_add_round_key(block, rk, 10)
+
+# Decrypt in place ('inv_box' is the inverse S-box table).
+function aes128_decrypt(rk: bytes[176], inv_box: bytes[256], block: bytes[16])
+    aes_add_round_key(block, rk, 10)
+    loop(round in 0 ..< 9)
+        aes_inv_shift_rows(block)
+        aes_sub_bytes(block, inv_box)
+        aes_add_round_key(block, rk, 9 - round)
+        aes_inv_mix_columns(block)
+    aes_inv_shift_rows(block)
+    aes_sub_bytes(block, inv_box)
+    aes_add_round_key(block, rk, 0)
+
+test "known S-box values (FIPS 197)"
+    expect aes_sbox(0x00) is 0x63
+    expect aes_sbox(0x01) is 0x7c
+    expect aes_sbox(0x53) is 0xed
+    expect aes_sbox(0xff) is 0x16
+    expect gf256_mul(0x57, 0x83) is 0xc1           # the example in FIPS 197 4.2
+
+test "the inverse S-box undoes the S-box, for all 256 bytes"
+    ok = true
+    loop(i in 0 ..< 256)
+        x = i as u8
+        if aes_inv_sbox(aes_sbox(x)) is not x
+            ok = false
+    expect ok
+
+
+test "AES-128 known answer (FIPS 197, appendix C.1)"
+    sbox = [0 as u8; 256]
+    inv_box = [0 as u8; 256]
+    aes_sbox_table(sbox)
+    aes_inv_sbox_table(inv_box)
+    key: bytes[16] = [0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07,
+                      0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f]
+    block: bytes[16] = [0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77,
+                        0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff]
+    rk = [0 as u8; 176]
+    aes128_expand_key(key, sbox, rk)
+    expect rk[175] is 0xc5                          # last byte of round key 10
+    aes128_encrypt(rk, sbox, block)
+    expect block[0] is 0x69 and block[1] is 0xc4 and block[15] is 0x5a
+    aes128_decrypt(rk, inv_box, block)
+    expect block[0] is 0x00 and block[1] is 0x11 and block[15] is 0xff
+
+test "MixColumns known column (db 13 53 45 -> 8e 4d a1 bc) and its inverse"
+    s = [0 as u8; 16]
+    s[0] = 0xdb
+    s[1] = 0x13
+    s[2] = 0x53
+    s[3] = 0x45
+    aes_mix_columns(s)
+    expect s[0] is 0x8e and s[1] is 0x4d and s[2] is 0xa1 and s[3] is 0xbc
+    aes_inv_mix_columns(s)
+    expect s[0] is 0xdb and s[3] is 0x45

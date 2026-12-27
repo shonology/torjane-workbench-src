@@ -1,0 +1,190 @@
+# torjane 2
+# Lab 4.1 - How a block cipher is built: a toy SPN, then real AES rounds
+#
+#   python -m minicomp run        examples/labs/4_1_spn_and_aes.tj
+#   python -m minicomp test       examples/labs/4_1_spn_and_aes.tj
+#   python -m minicomp experiment examples/labs/4_1_spn_and_aes.tj
+#
+# THE STORY
+#   Modern block ciphers are "substitution-permutation networks" (SPNs).
+#   Every round does three things:
+#     1. mix in a round key            (xor)             - the secret
+#     2. substitute small pieces       (S-boxes)         - "confusion"
+#     3. move and mix bits around      (permutation,     - "diffusion"
+#                                       AES: ShiftRows + MixColumns)
+#   Part 1 is the classic 16-bit toy SPN from Howard Heys' tutorial on
+#   linear and differential cryptanalysis (lab 4.4 breaks it).
+#   Part 2 traces real AES-128 round by round (FIPS 197, appendix B).
+#   The experiment shows the "avalanche": after enough rounds, flipping ONE
+#   input bit flips about HALF of the output bits.
+#
+# The AES here is the fast table version from 'use aes' (it leaks through
+# the cache - see lab 3.2).
+
+use aes, bits
+
+# ---- part 1: the toy SPN (16-bit block, four 4-bit S-boxes, 4 rounds) -------
+function spn_sbox(x: int) -> int
+    requires 0 <= x and x < 16
+    s: [int; 16] = [14, 4, 13, 1, 2, 15, 11, 8, 3, 10, 6, 12, 5, 9, 0, 7]
+    return s[x]
+
+function spn_inv_sbox(y: int) -> int
+    requires 0 <= y and y < 16
+    s: [int; 16] = [14, 3, 4, 8, 1, 12, 10, 15, 7, 13, 9, 6, 11, 2, 0, 5]
+    return s[y]
+
+function substitute(w: int, inverse: bool) -> int
+    requires 0 <= w and w < 65536
+    out = 0
+    loop(i in 0 ..< 4)
+        nib = (w >> (4 * i)) & 15
+        if inverse
+            out = out | (spn_inv_sbox(nib) << (4 * i))
+        else
+            out = out | (spn_sbox(nib) << (4 * i))
+    return out
+
+# Bit j of S-box i moves to bit i of S-box j (a transpose; its own inverse).
+# Bits are numbered 0..15 from the LEFT, as in Heys' tutorial.
+function permute(w: int) -> int
+    requires 0 <= w and w < 65536
+    out = 0
+    loop(i in 0 ..< 16)
+        bit = (w >> (15 - i)) & 1
+        j = (i % 4) * 4 + i / 4
+        out = out | (bit << (15 - j))
+    return out
+
+# 4 rounds with 5 round keys k[0..4]; the last round has no permutation.
+function spn_encrypt(p: int, k: [int; 5]) -> int
+    requires 0 <= p and p < 65536
+    w = p
+    loop(r in 0 ..< 3)
+        w = permute(substitute((w xor k[r]) & 65535, false))
+    return substitute((w xor k[3]) & 65535, false) xor k[4]
+
+function spn_decrypt(c: int, k: [int; 5]) -> int
+    requires 0 <= c and c < 65536
+    w = substitute((c xor k[4]) & 65535, true) xor k[3]
+    loop(r in 0 ..< 3)
+        w = substitute(permute(w & 65535), true) xor k[2 - r]
+    return w & 65535
+
+# The same cipher cut off after 'rounds' rounds (for the avalanche experiment).
+function spn_partial(p: int, k: [int; 5], rounds: int) -> int
+    requires 0 <= p and p < 65536 and 1 <= rounds and rounds <= 4
+    w = p
+    loop(r in 0 ..< rounds)
+        w = substitute((w xor k[r]) & 65535, false)
+        if r < 3
+            w = permute(w)
+    return w
+
+# ---- part 2: AES-128, round by round -----------------------------------------
+function show_state(label: string, s: bytes[16])
+    t = ""
+    loop(i in 0 ..< 16)
+        t = t + hex(s[i])
+    print label + t
+
+# AES cut off after 'rounds' full rounds (1..10).
+function aes_partial(rk: bytes[176], sbox: bytes[256], block: bytes[16], rounds: int)
+    requires 1 <= rounds and rounds <= 10
+    aes_add_round_key(block, rk, 0)
+    loop(r from 1 to rounds)
+        aes_sub_bytes(block, sbox)
+        aes_shift_rows(block)
+        if r < 10
+            aes_mix_columns(block)
+        aes_add_round_key(block, rk, r)
+
+function differing_bits(a: bytes[16], b: bytes[16]) -> int
+    n = 0
+    loop(i in 0 ..< 16)
+        n = n + hamming_weight8(a[i] xor b[i])
+    return n
+
+# ---- main -------------------------------------------------------------------
+k: [int; 5] = [0x3a94, 0xd63f, 0x1b2c, 0x8f47, 0x6e05]
+p = 0x26b7
+c = spn_encrypt(p, k)
+print "toy SPN: " + hex(p as u32) + " -> " + hex(c as u32) + " -> " + hex(spn_decrypt(c, k) as u32)
+
+sbox = [0 as u8; 256]
+aes_sbox_table(sbox)
+key: bytes[16] = [0x2b, 0x7e, 0x15, 0x16, 0x28, 0xae, 0xd2, 0xa6,
+                  0xab, 0xf7, 0x15, 0x88, 0x09, 0xcf, 0x4f, 0x3c]
+pt: bytes[16] = [0x32, 0x43, 0xf6, 0xa8, 0x88, 0x5a, 0x30, 0x8d,
+                 0x31, 0x31, 0x98, 0xa2, 0xe0, 0x37, 0x07, 0x34]
+rk = [0 as u8; 176]
+aes128_expand_key(key, sbox, rk)
+s = pt
+show_state("AES input        ", s)
+aes_add_round_key(s, rk, 0)
+show_state("  + round key 0  ", s)
+loop(r from 1 to 10)
+    aes_sub_bytes(s, sbox)
+    aes_shift_rows(s)
+    if r < 10
+        aes_mix_columns(s)
+    aes_add_round_key(s, rk, r)
+    label = "  after round " + str(r) + "  "
+    if r == 10
+        label = "  after round 10 "
+    show_state(label, s)
+print "(FIPS 197 appendix B says: 3925841d02dc09fbdc118597196a0b32)"
+
+# ---- tests ------------------------------------------------------------------
+test "SPN decryption undoes encryption (300 inputs)"
+    k: [int; 5] = [0x1234, 0xabcd, 0x0f0f, 0x5a5a, 0x9999]
+    ok = true
+    loop(i in 0 ..< 300)
+        p = (i * 217 + 11) % 65536
+        if spn_decrypt(spn_encrypt(p, k), k) is not p
+            ok = false
+    expect ok
+
+test "the S-box tables are inverses and the permutation is its own inverse"
+    loop(x in 0 ..< 16)
+        expect spn_inv_sbox(spn_sbox(x)) is x
+    expect permute(permute(0xbeef)) is 0xbeef
+    expect permute(0x8000) is 0x8000 and permute(0x4000) is 0x0800
+
+test "AES rounds give the FIPS 197 appendix B ciphertext"
+    sbox = [0 as u8; 256]
+    aes_sbox_table(sbox)
+    key: bytes[16] = [0x2b, 0x7e, 0x15, 0x16, 0x28, 0xae, 0xd2, 0xa6,
+                      0xab, 0xf7, 0x15, 0x88, 0x09, 0xcf, 0x4f, 0x3c]
+    s: bytes[16] = [0x32, 0x43, 0xf6, 0xa8, 0x88, 0x5a, 0x30, 0x8d,
+                    0x31, 0x31, 0x98, 0xa2, 0xe0, 0x37, 0x07, 0x34]
+    rk = [0 as u8; 176]
+    aes128_expand_key(key, sbox, rk)
+    aes_partial(rk, sbox, s, 10)
+    expect s[0] is 0x39 and s[1] is 0x25 and s[14] is 0x0b and s[15] is 0x32
+
+# ---- experiment ---------------------------------------------------------------
+experiment "avalanche: output bits changed by flipping 1 input bit (average of 16)"
+    sbox = [0 as u8; 256]
+    aes_sbox_table(sbox)
+    key: bytes[16] = [0x2b, 0x7e, 0x15, 0x16, 0x28, 0xae, 0xd2, 0xa6,
+                      0xab, 0xf7, 0x15, 0x88, 0x09, 0xcf, 0x4f, 0x3c]
+    rk = [0 as u8; 176]
+    aes128_expand_key(key, sbox, rk)
+    k: [int; 5] = [0x3a94, 0xd63f, 0x1b2c, 0x8f47, 0x6e05]
+    loop(rounds from 1 to 4)
+        spn_total = 0
+        aes_total = 0
+        loop(bit in 0 ..< 16)
+            p = (bit * 4099 + 77) % 65536
+            spn_total = spn_total + hamming_weight((spn_partial(p, k, rounds) xor spn_partial(p xor (1 << bit), k, rounds)) as u32)
+            a = [0 as u8; 16]
+            b = [0 as u8; 16]
+            a[0] = bit as u8
+            b[0] = a[0]
+            b[bit] = b[bit] xor 1                 # flip one bit in byte 'bit'
+            aes_partial(rk, sbox, a, rounds)
+            aes_partial(rk, sbox, b, rounds)
+            aes_total = aes_total + differing_bits(a, b)
+        plot "toy SPN (of 16 bits, ideal 8)", rounds, spn_total / 16
+        plot "AES (of 128 bits, ideal 64)", rounds, aes_total / 16

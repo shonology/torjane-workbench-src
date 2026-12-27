@@ -1,0 +1,50 @@
+# torjane 2: repricing_lab.tj - code that was "correct" until the world changed.
+#
+# Nothing in this file changes over time.  What changes is what attackers
+# know.  Run:
+#     python -m minicomp risk examples/repricing_lab.tj --history
+# and watch the risk of each function jump on the day a technique was
+# published, although its code never changed ("mark to market").
+#
+#   lookup     The textbook-correct bounds check  'if i < n { return t[i]; }'.
+#              Safe for decades; since Spectre (2018) the CPU can run the load
+#              speculatively BEFORE the check finishes and leak t[i] for an
+#              out-of-range i through the cache (CWE-1037).
+#   compress   Rounds a secret coefficient with '/'.  Fine until KyberSlash
+#              (2023): division time depends on the value on many CPUs, which
+#              leaked ML-KEM secret keys (CWE-208).
+#   checksum   Fixed bounds, no division, no secret-dependent exit: stays low.
+#
+# Run:    python -m minicomp risk examples/repricing_lab.tj
+#         python -m minicomp risk examples/repricing_lab.tj --as-of 2017-12
+
+function lookup(t: [u32; 16], i: int, n: int) -> u32
+    if i < n                           # correct check ... and the Spectre v1 gadget
+        return t[i]
+
+    return 0
+
+
+# Kyber-style rounding of a coefficient to 1 bit: round(2 * c / q) mod 2.
+function compress(coeffs: [u32; 8], k: int) -> u32
+    requires k >= 0 and k < 8
+
+    q: u32 = 3329
+    return ((coeffs[k] * 2 + q / 2) / q) % 2    # division on secret data
+
+
+function checksum(data: [u32; 8]) -> u32
+    sum: u32 = 0
+    i = 0
+    loop(while i < 8)
+        sum = rotl(sum, 5) ^ data[i]
+        i = i + 1
+
+    return sum
+
+
+table = [7 as u32; 16]
+secret = [1000 as u32, 2000, 3000, 100, 1700, 2500, 50, 3300]
+print("lookup(3)    = " + str(lookup(table, 3, 16)))
+print("compress(1)  = " + str(compress(secret, 1)))
+print("checksum     = " + hex(checksum(secret)))

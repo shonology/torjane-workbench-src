@@ -1,0 +1,72 @@
+# torjane 2: prove_lab.tj - Z3 proves contracts for ALL inputs, or finds inputs that break them.
+#
+#   python -m minicomp prove examples/prove_lab.tj
+#
+# Each broken function has a fixed twin.  The fixed ones are PROVED; the
+# broken ones get a COUNTEREXAMPLE: real inputs you can run to see the bug.
+
+# ---- 1. Array index from the caller ------------------------------------
+function get(t: [u32; 16], i: int) -> u32
+    return t[i]                        # i = -1 or i = 16 reads outside t
+
+
+function get_safe(t: [u32; 16], i: int) -> u32
+    requires i >= 0 and i < 16          # the caller must pass a valid index
+
+    return t[i]
+
+
+# ---- 2. Copy with a caller-chosen length (the Heartbleed pattern) --------
+function copy(dst: bytes[16], src: bytes[16], n: int)
+    requires n >= 0                     # checks the sign, forgets the size
+
+    i = 0
+    loop(while i < n)
+        dst[i] = src[i]                 # Z3: n = 17 writes dst[16]
+        i = i + 1
+
+
+
+function copy_safe(dst: bytes[16], src: bytes[16], n: int)
+    requires n >= 0 and n <= 16
+
+    i = 0
+    loop(while i < n)
+        dst[i] = src[i]
+        i = i + 1
+
+
+
+# ---- 3. A promise ('ensures') that the code does not keep ---------------
+function average(a: int, b: int) -> int
+    ensures result >= 0
+
+    return (a + b) / 2                  # breaks for negative inputs, and a + b can overflow
+
+
+function average_safe(a: int, b: int) -> int
+    requires a >= 0 and b >= 0 and a <= 1000000 and b <= 1000000
+    ensures result >= 0 and result <= a + b
+
+    return (a + b) / 2
+
+
+# ---- 4. Calls are checked against the callee's contract ------------------
+function caller() -> u32
+    t = [7 as u32; 16]
+    return get_safe(t, 16)              # Z3: breaks get_safe's 'requires'
+
+
+function caller_safe() -> u32
+    t = [7 as u32; 16]
+    return get_safe(t, 15)
+
+
+# ---- main: runs only safe inputs, so the program itself succeeds ---------
+table = [1 as u32; 16]
+dst = [0 as u8; 16]
+src = [9 as u8; 16]
+copy_safe(dst, src, 16)
+print(get_safe(table, 3))
+print(average_safe(10, 20))
+print(caller_safe())

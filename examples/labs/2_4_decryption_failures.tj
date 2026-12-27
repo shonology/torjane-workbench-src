@@ -1,0 +1,171 @@
+# torjane 2
+# Lab 2.4 - Decryption failures: how much noise and compression can Kyber take?
+#
+#   python -m minicomp run        examples/labs/2_4_decryption_failures.tj
+#   python -m minicomp test       examples/labs/2_4_decryption_failures.tj
+#   python -m minicomp experiment examples/labs/2_4_decryption_failures.tj
+#
+# THE STORY
+#   In ML-KEM (Kyber) every message bit arrives with some noise on top:
+#       w = m * q/2 + noise,         decryption is right while |noise| < q/4 = 832
+#   The noise has two sources:
+#     1. the small secret and error polynomials (sizes set by eta1, eta2):
+#            noise = e.r - s.(e1 + cu) + e2 + cv
+#     2. COMPRESSION: to make ciphertexts shorter, Kyber keeps only du bits of
+#        each number in u and dv bits in v.  Rounding adds the errors cu, cv.
+#   Fewer bits = shorter ciphertext, but more noise.  Too much noise and some
+#   decryptions fail - and failures are an attack surface: an attacker who
+#   sees which ciphertexts fail learns about the secret ("failure boosting",
+#   D'Anvers et al., 2019).  So the designers pick parameters that make a
+#   failure astronomically rare: about 2^-139 for ML-KEM-512.
+#
+#   This lab simulates ONE coefficient of the noise (512 products for
+#   ML-KEM-512) many times, for the real parameters and for greedier ones.
+#   Real ML-KEM-512:  eta1 = 3, eta2 = 2, du = 10, dv = 4.
+
+# ---- randomness (xorshift, NOT cryptographic) -----------------------------------
+function next_random(state: [u64; 1]) -> u64
+    x = state[0]
+    x = x xor (x << 13)
+    x = x xor (x >> 7)
+    x = x xor (x << 17)
+    state[0] = x
+    return x
+
+# Centered binomial noise: eta coin flips minus eta more, so -eta .. +eta.
+# To be quick, we read the value for every possible pattern of 2*eta bits from
+# a table made once (a "precomputed table": a common speed trick).
+function make_cbd_table(eta: int, table: [int; 256])
+    requires 1 <= eta and eta <= 4
+    loop(pattern in 0 ..< 256)
+        v = 0
+        loop(j in 0 ..< eta)
+            v = v + ((pattern >> j) & 1) - ((pattern >> (j + eta)) & 1)
+        table[pattern] = v
+
+# ---- compression (FIPS 203, section 4.2.1) ----------------------------------
+# compress:   x -> round(x * 2^d / q) mod 2^d          (keeps d bits)
+# decompress: y -> round(y * q / 2^d)
+function compress(x: int, d: int) -> int
+    requires 0 <= x and x < 3329 and 1 <= d and d <= 11
+    return (((x << d) + 1664) / 3329) & ((1 << d) - 1)      # mod 2^d, as a mask
+
+function decompress(y: int, d: int) -> int
+    requires 0 <= y and y < (1 << d) and 1 <= d and d <= 11
+    return (y * 3329 + (1 << (d - 1))) >> d
+
+# The rounding error, as a number between -1664 and 1664.
+function centered(x: int) -> int
+    t = ((x % 3329) + 3329) % 3329
+    if t > 1664
+        return t - 3329
+    return t
+
+function compression_error(x: int, d: int) -> int
+    requires 0 <= x and x < 3329 and 1 <= d and d <= 11
+    return centered(decompress(compress(x, d), d) - x)
+
+# The largest rounding error over every x in 0 .. q-1.
+function worst_error(d: int) -> int
+    requires 1 <= d and d <= 11
+    worst = 0
+    loop(x in 0 ..< 3329)
+        err = compression_error(x, d)
+        if err < 0
+            err = 0 - err
+        if err > worst
+            worst = err
+    return worst
+
+# ---- one simulated noise coefficient -------------------------------------------
+# All tables for one parameter set: noise tables for eta1 and eta2, and the
+# rounding error of every x for du and dv.
+function make_tables(eta1: int, eta2: int, du: int, dv: int, t1: [int; 256], t2: [int; 256],
+                     cu: [int; 3329], cv: [int; 3329])
+    requires 1 <= eta1 and eta1 <= 4 and 1 <= eta2 and eta2 <= 4
+    requires 1 <= du and du <= 11 and 1 <= dv and dv <= 11
+    make_cbd_table(eta1, t1)
+    make_cbd_table(eta2, t2)
+    loop(x in 0 ..< 3329)
+        cu[x] = compression_error(x, du)
+        cv[x] = compression_error(x, dv)
+
+# k * 256 = 512 terms for ML-KEM-512.  (The terms are independent here; in the
+# real scheme they come from polynomial products, with the same sizes.)
+# One 64-bit random number feeds one term: 8 bits each for e, r, s and e1
+# (the tables only look at the low 2*eta bits), and the top 32 bits pick x.
+function noise_sample(state: [u64; 1], t1: [int; 256], t2: [int; 256],
+                      cu: [int; 3329], cv: [int; 3329]) -> int
+    total = 0
+    loop(512 times)
+        bits = next_random(state)
+        e = t1[(bits & 255) as int]
+        r = t1[((bits >> 8) & 255) as int]
+        s = t1[((bits >> 16) & 255) as int]
+        e1 = t2[((bits >> 24) & 255) as int]
+        x = ((bits >> 32) % 3329) as int
+        total = total + e * r - s * (e1 + cu[x])
+    bits = next_random(state)
+    return total + t2[(bits & 255) as int] + cv[((bits >> 32) % 3329) as int]
+
+# Run 'trials' samples; return how many failed (|noise| >= 832).
+# The largest |noise| seen is left in biggest[0].
+function failures(state: [u64; 1], trials: int, eta1: int, eta2: int, du: int, dv: int,
+                  biggest: [int; 1]) -> int
+    requires 1 <= eta1 and eta1 <= 4 and 1 <= eta2 and eta2 <= 4
+    requires 1 <= du and du <= 11 and 1 <= dv and dv <= 11
+    t1 = [0; 256]
+    t2 = [0; 256]
+    cu = [0; 3329]
+    cv = [0; 3329]
+    make_tables(eta1, eta2, du, dv, t1, t2, cu, cv)
+    bad = 0
+    biggest[0] = 0
+    loop(trials times)
+        n = noise_sample(state, t1, t2, cu, cv)
+        if n < 0
+            n = 0 - n
+        if n > biggest[0]
+            biggest[0] = n
+        if n >= 832
+            bad = bad + 1
+    return bad
+
+function report(state: [u64; 1], name: string, eta1: int, eta2: int, du: int, dv: int)
+    requires 1 <= eta1 and eta1 <= 4 and 1 <= eta2 and eta2 <= 4
+    requires 1 <= du and du <= 11 and 1 <= dv and dv <= 11
+    biggest = [0; 1]
+    bad = failures(state, 40, eta1, eta2, du, dv, biggest)
+    print name + "  biggest |noise| " + str(biggest[0]) + " of 832,  failures " + str(bad) + " of 40"
+
+# ---- main ------------------------------------------------------------------
+rng = [0xdeadbeefcafef00d as u64; 1]
+print "compression rounding error: at most " + str(worst_error(10)) + " with 10 bits, " + str(worst_error(4)) + " with 4 bits"
+report(rng, "ML-KEM-512   (du 10, dv 4)", 3, 2, 10, 4)
+report(rng, "greedy       (du  6, dv 4)", 3, 2, 6, 4)
+report(rng, "too greedy   (du  5, dv 3)", 3, 2, 5, 3)
+
+# ---- tests ------------------------------------------------------------------
+test "compression error is never above q / 2^(d+1) (rounded up)"
+    loop(d from 1 to 11)
+        bound = (3329 + (1 << d)) >> (d + 1)       # q / 2^(d+1), rounded
+        expect worst_error(d) <= bound
+
+test "real ML-KEM-512 parameters: no failure in 20 samples, noise far below q/4"
+    rng = [42 as u64; 1]
+    biggest = [0; 1]
+    expect failures(rng, 20, 3, 2, 10, 4, biggest) is 0
+    expect biggest[0] < 500
+
+test "too much compression makes decryption fail"
+    rng = [42 as u64; 1]
+    biggest = [0; 1]
+    expect failures(rng, 20, 3, 2, 5, 3, biggest) > 0
+
+# ---- experiment ---------------------------------------------------------------
+experiment "failures (of 40) as u is compressed to fewer bits (dv = 4)"
+    rng = [7 as u64; 1]
+    biggest = [0; 1]
+    loop(du from 4 to 10)
+        plot "failures", du, failures(rng, 40, 3, 2, du, 4, biggest)
+        plot "biggest noise / 100", du, biggest[0] / 100

@@ -1,0 +1,159 @@
+# torjane 2
+# Lab 3.2 - Cache attack: a table read at a secret position leaks the key
+#
+#   python -m minicomp run        examples/labs/3_2_cache_attack.tj
+#   python -m minicomp test       examples/labs/3_2_cache_attack.tj
+#   python -m minicomp experiment examples/labs/3_2_cache_attack.tj
+#
+# THE STORY
+#   Fast AES code reads its S-box (or "T-tables") from memory at the position
+#   plaintext xor key.  The CPU cache keeps recently read memory in LINES of
+#   64 bytes.  An attacker on the same machine (another process, another VM,
+#   or JavaScript in a browser) can see WHICH lines were read:
+#     Flush+Reload: flush the table from the cache, let the victim encrypt,
+#     then time a read of each line - a fast read means the victim used it.
+#   (Bernstein 2005; Osvik, Shamir and Tromer 2006 got full AES keys this way.)
+#
+#   Model here: a 256-entry table of 4-byte words = 16 cache lines of 16
+#   entries, so a read of entry x touches line x >> 4.  Each encryption makes
+#   40 reads: the 16 first-round reads  sbox[p[i] xor k[i]]  that we attack,
+#   and 24 more at positions we cannot predict (the later rounds).
+#   Seeing line (p xor k) >> 4 tells us the TOP 4 BITS of each key byte:
+#   64 of the 128 key bits.  (Second-round attacks then get the rest.)
+#
+# THE FIX
+#   Read the table in a way that does not depend on the secret: ct_lookup
+#   reads every entry (all lines get touched), or compute the S-box with no
+#   table at all (bitslicing, or 'use aes': aes_sbox), or use the CPU's AES
+#   instructions (AES-NI).  Try it: mark 'key' as 'secret' in victim_leaky
+#   and the checker flags the table read (SEC015).
+
+# ---- randomness (xorshift, NOT cryptographic) --------------------------------
+function next_random(state: [u64; 1]) -> u64
+    x = state[0]
+    x = x xor (x << 13)
+    x = x xor (x >> 7)
+    x = x xor (x << 17)
+    state[0] = x
+    return x
+
+# ---- the victim -------------------------------------------------------------
+# One encryption, as the cache sees it: which of the 16 lines were read.
+function victim_leaky(key: bytes[16], p: bytes[16], table: bytes[256], noise: [u64; 1],
+                      lines: [bool; 16]) -> int
+    loop(i in 0 ..< 16)
+        lines[i] = false
+    sum = 0
+    loop(i in 0 ..< 16)                               # the first round: our target
+        x = p[i] xor key[i]
+        sum = sum + (table[x] as int)                 # the leaky read
+        lines[(x >> 4) as int] = true
+    loop(24 times)                                    # the later rounds: "noise"
+        lines[(next_random(noise) % 16) as int] = true
+    return sum
+
+# The fixed victim: ct_lookup reads all 256 entries, so every line is touched.
+function victim_constant_time(secret key: bytes[16], p: bytes[16], table: bytes[256],
+                              lines: [bool; 16]) -> int
+    sum = 0
+    loop(i in 0 ..< 16)
+        sum = sum + (ct_lookup(table, (p[i] xor key[i]) as int) as int)
+    loop(i in 0 ..< 16)
+        lines[i] = true                               # what the cache sees: everything
+    return sum
+
+# ---- the attacker -------------------------------------------------------------
+# votes[16 * i + g]: in how many encryptions was the line predicted by guess
+# g (for the top nibble of key byte i) really read?  The right guess is read
+# EVERY time; a wrong one only when the noise happens to hit its line.
+function vote(p: bytes[16], lines: [bool; 16], votes: [int; 256])
+    loop(i in 0 ..< 16)
+        top = (p[i] >> 4) as int
+        loop(g in 0 ..< 16)
+            if lines[top xor g]
+                votes[16 * i + g] = votes[16 * i + g] + 1
+
+function best_guess(votes: [int; 256], i: int) -> int
+    requires 0 <= i and i < 16
+    best = 0
+    loop(g in 1 ..< 16)
+        if votes[16 * i + g] > votes[16 * i + best]
+            best = g
+    return best
+
+# Run the whole attack with n encryptions of random plaintexts.
+# Returns how many of the 16 top nibbles came out right.
+function attack(key: bytes[16], n: int, seed: u64, fixed: bool, votes: [int; 256]) -> int
+    table = [0 as u8; 256]
+    loop(i in 0 ..< 256)
+        table[i] = ((i * 7 + 3) % 256) as u8          # any table: only WHERE matters
+    rng = [seed; 1]
+    noise = [seed xor 0x5555; 1]
+    p = [0 as u8; 16]
+    lines = [false; 16]
+    loop(i in 0 ..< 256)
+        votes[i] = 0
+    loop(n times)
+        loop(i in 0 ..< 16)
+            p[i] = (next_random(rng) & 255) as u8     # the attacker knows p
+        if fixed
+            victim_constant_time(key, p, table, lines) |> discard
+        else
+            victim_leaky(key, p, table, noise, lines) |> discard
+        vote(p, lines, votes)
+    right = 0
+    loop(i in 0 ..< 16)
+        if best_guess(votes, i) == ((key[i] >> 4) as int)
+            right = right + 1
+    return right
+
+# Takes a result we do not need (so the "ignored result" check, SEC008, stays quiet).
+function discard(x: int)
+    return
+
+# ---- main -------------------------------------------------------------------
+key: bytes[16] = [0x2b, 0x7e, 0x15, 0x16, 0x28, 0xae, 0xd2, 0xa6,
+                  0xab, 0xf7, 0x15, 0x88, 0x09, 0xcf, 0x4f, 0x3c]
+votes = [0; 256]
+right = attack(key, 200, 0x1234567, false, votes)
+print "leaky table, 200 encryptions: " + str(right) + " of 16 key nibbles right"
+guess = ""
+real = ""
+loop(i in 0 ..< 16)
+    guess = guess + hex(best_guess(votes, i) as u8) + " "
+    real = real + hex(key[i] >> 4) + " "
+print "  recovered top nibbles: " + guess
+print "  real top nibbles:      " + real
+print "  key byte 0: right guess seen " + str(votes[16 * 0 + 2]) + " of 200 times, the best wrong guess " + str(votes[16 * 0 + 3])
+right = attack(key, 200, 0x1234567, true, votes)
+print "constant-time lookup, 200 encryptions: " + str(right) + " of 16 right (chance: about 1)"
+
+# ---- tests ------------------------------------------------------------------
+test "the leaky table gives away all 16 top nibbles"
+    key: bytes[16] = [1, 35, 69, 103, 137, 171, 205, 239, 254, 220, 186, 152, 118, 84, 50, 16]
+    votes = [0; 256]
+    expect attack(key, 150, 99, false, votes) is 16
+
+test "with ct_lookup every guess gets the same votes"
+    key: bytes[16] = [1, 35, 69, 103, 137, 171, 205, 239, 254, 220, 186, 152, 118, 84, 50, 16]
+    votes = [0; 256]
+    attack(key, 50, 99, true, votes) |> discard
+    same = true
+    loop(i in 0 ..< 256)
+        if votes[i] is not 50
+            same = false
+    expect same
+
+# ---- experiment ------------------------------------------------------------------
+experiment "key byte 0: votes for the right guess vs the best wrong guess"
+    key: bytes[16] = [0x2b, 0x7e, 0x15, 0x16, 0x28, 0xae, 0xd2, 0xa6,
+                      0xab, 0xf7, 0x15, 0x88, 0x09, 0xcf, 0x4f, 0x3c]
+    votes = [0; 256]
+    loop(n from 10 to 150 step 20)
+        attack(key, n, 5, false, votes) |> discard
+        wrong = 0
+        loop(g in 0 ..< 16)
+            if g is not 2 and votes[g] > wrong
+                wrong = votes[g]
+        plot "right guess (%)", n, 100 * votes[2] / n
+        plot "best wrong guess (%)", n, 100 * wrong / n

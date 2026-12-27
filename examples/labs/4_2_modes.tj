@@ -1,0 +1,181 @@
+# torjane 2
+# Lab 4.2 - Block cipher modes: the ECB "penguin" and CTR nonce reuse
+#
+#   python -m minicomp run  examples/labs/4_2_modes.tj
+#   python -m minicomp test examples/labs/4_2_modes.tj
+#
+# THE STORY
+#   AES encrypts exactly 16 bytes.  A "mode" says how to encrypt more.
+#     ECB:  every block on its own.  Equal blocks give equal ciphertext, so
+#           the SHAPE of the data shows through (the famous "ECB penguin":
+#           Linux's Tux encrypted in ECB is still a penguin).
+#     CBC:  xor each block with the previous ciphertext first (and a random
+#           IV for the first block): equal blocks no longer look equal.
+#     CTR:  encrypt a counter (nonce || 0, nonce || 1, ...) and xor that
+#           "keystream" onto the data.  Fast and simple - but if a nonce is
+#           EVER used twice with the same key, c1 xor c2 = p1 xor p2, and
+#           whoever knows one message reads the other.  (Real cases: WEP's
+#           24-bit IVs, KRACK on WPA2 in 2017, nonce reuse in AES-GCM.)
+#
+# THE FIX
+#   Never use ECB.  Use an AEAD mode (AES-GCM, ChaCha20-Poly1305) with a
+#   nonce that never repeats: a counter, or 96 random bits (and a key change
+#   long before 2^32 messages).  GCM nonce reuse is even worse than CTR's:
+#   it also leaks the authentication key.
+
+use aes
+
+# The picture: 8 rows of 8 blocks, one bit per block (1 = '#', 0 = ' ').
+# Each '#' block is 16 bytes of '#', each blank block 16 spaces: 1024 bytes.
+#      ........        ..####..        .#....#.  (twice)
+#      ########        ###..###  (twice)        ########       -> a little house
+function make_picture(data: [u8; 1024])
+    rows: [int; 8] = [0x00, 0x3c, 0x42, 0x42, 0xff, 0xe7, 0xe7, 0xff]
+    loop(r in 0 ..< 8)
+        loop(b in 0 ..< 8)
+            fill: u8 = 32                               # ' '
+            if (rows[r] >> (7 - b)) & 1 == 1
+                fill = 35                               # '#'
+            loop(i in 0 ..< 16)
+                data[128 * r + 16 * b + i] = fill
+
+# Show the 64 blocks: one letter per block, chosen by its first byte.
+# Equal blocks get equal letters, so patterns stay visible.
+# raw = true shows the plaintext itself ('#' or '.').
+function show_blocks(title: string, data: [u8; 1024], raw: bool)
+    print title
+    loop(r in 0 ..< 8)
+        line = "    "
+        loop(b in 0 ..< 8)
+            v = data[128 * r + 16 * b] as int
+            letter = ascii(65 + v % 26)
+            if raw
+                letter = "."
+                if v == 35
+                    letter = "#"
+            line = line + letter + letter + letter
+        print line
+
+# ---- modes -------------------------------------------------------------------
+function ecb_encrypt(rk: bytes[176], sbox: bytes[256], data: [u8; 1024])
+    block = [0 as u8; 16]
+    loop(b in 0 ..< 64)
+        loop(i in 0 ..< 16)
+            block[i] = data[16 * b + i]
+        aes128_encrypt(rk, sbox, block)
+        loop(i in 0 ..< 16)
+            data[16 * b + i] = block[i]
+
+function cbc_encrypt(rk: bytes[176], sbox: bytes[256], iv: bytes[16], data: [u8; 1024])
+    chain = iv
+    loop(b in 0 ..< 64)
+        loop(i in 0 ..< 16)
+            chain[i] = chain[i] xor data[16 * b + i]
+        aes128_encrypt(rk, sbox, chain)
+        loop(i in 0 ..< 16)
+            data[16 * b + i] = chain[i]
+
+# CTR: keystream block j = AES(nonce (8 bytes) || j (8 bytes)); xor it on.
+# Encryption and decryption are the same operation.
+function ctr_crypt(rk: bytes[176], sbox: bytes[256], nonce: u64, data: bytes[64], n: int)
+    requires 0 <= n and n <= 64
+    block = [0 as u8; 16]
+    loop(j in 0 ..< 4)
+        loop(i in 0 ..< 8)
+            block[i] = ((nonce >> ((8 * (7 - i)) as u64)) & 255) as u8
+            block[8 + i] = 0
+        block[15] = j as u8
+        aes128_encrypt(rk, sbox, block)
+        loop(i in 0 ..< 16)
+            if 16 * j + i < n
+                data[16 * j + i] = data[16 * j + i] xor block[i]
+
+function text(data: bytes[64], n: int) -> string
+    requires 0 <= n and n <= 64
+    s = ""
+    loop(i in 0 ..< n)
+        s = s + ascii(data[i])
+    return s
+
+# ---- main ---------------------------------------------------------------------
+sbox = [0 as u8; 256]
+aes_sbox_table(sbox)
+key: bytes[16] = "a 16 byte secret"
+rk = [0 as u8; 176]
+aes128_expand_key(key, sbox, rk)
+
+plain = [0 as u8; 1024]
+make_picture(plain)
+show_blocks("the plaintext (64 blocks of 16 bytes):", plain, true)
+ecb = plain
+ecb_encrypt(rk, sbox, ecb)
+show_blocks("ECB ciphertext - the house is still there:", ecb, false)
+cbc = plain
+iv: bytes[16] = [0x8a, 0x13, 0x55, 0xe0, 0x2c, 0x91, 0x07, 0xbb, 0x60, 0x4f, 0xd2, 0x39, 0x1e, 0xa8, 0x75, 0xc6]
+cbc_encrypt(rk, sbox, iv, cbc)
+show_blocks("CBC ciphertext - no pattern left:", cbc, false)
+
+print ""
+print "CTR with the same nonce twice:"
+m1: bytes[64] = "Transfer 100 EUR to account DE44 5001 0517 5407 3249 31, ref 7"
+m2: bytes[64] = "Our new door code is 4-9-1-7, please do not write it down!"
+c1 = m1
+c2 = m2
+ctr_crypt(rk, sbox, 0x1122334455667788, c1, 62)
+ctr_crypt(rk, sbox, 0x1122334455667788, c2, 58)   # the mistake: same nonce
+known: bytes[64] = "Transfer 100 EUR to account DE44 5001 0517 5407 3249 31, ref 7"
+recovered = [0 as u8; 64]
+loop(i in 0 ..< 58)
+    recovered[i] = c1[i] xor c2[i] xor known[i]    # p2 = c1 xor c2 xor p1
+print "  attacker knows message 1 (a standard bank form) and reads message 2:"
+print "  \"" + text(recovered, 58) + "\""
+
+# ---- tests ------------------------------------------------------------------
+test "ECB: equal plaintext blocks give equal ciphertext blocks"
+    sbox = [0 as u8; 256]
+    aes_sbox_table(sbox)
+    key: bytes[16] = "a 16 byte secret"
+    rk = [0 as u8; 176]
+    aes128_expand_key(key, sbox, rk)
+    data = [0 as u8; 1024]
+    make_picture(data)
+    ecb_encrypt(rk, sbox, data)
+    same = true
+    loop(i in 0 ..< 16)
+        if data[i] is not data[16 + i]              # blocks 0 and 1 are both blank
+            same = false
+    expect same
+
+test "CBC: the same blank blocks now differ"
+    sbox = [0 as u8; 256]
+    aes_sbox_table(sbox)
+    key: bytes[16] = "a 16 byte secret"
+    rk = [0 as u8; 176]
+    aes128_expand_key(key, sbox, rk)
+    data = [0 as u8; 1024]
+    make_picture(data)
+    iv = [0 as u8; 16]
+    cbc_encrypt(rk, sbox, iv, data)
+    differ = false
+    loop(i in 0 ..< 16)
+        if data[i] is not data[16 + i]
+            differ = true
+    expect differ
+
+test "CTR decrypts, and nonce reuse leaks p1 xor p2"
+    sbox = [0 as u8; 256]
+    aes_sbox_table(sbox)
+    key: bytes[16] = "another key 1234"
+    rk = [0 as u8; 176]
+    aes128_expand_key(key, sbox, rk)
+    m: bytes[64] = "attack at dawn"
+    c = m
+    ctr_crypt(rk, sbox, 5, c, 14)
+    expect not ct_equal(c, m)
+    ctr_crypt(rk, sbox, 5, c, 14)
+    expect text(c, 14) is "attack at dawn"
+    a: bytes[64] = "aaaa"
+    b: bytes[64] = "abcd"
+    ctr_crypt(rk, sbox, 9, a, 4)
+    ctr_crypt(rk, sbox, 9, b, 4)
+    expect (a[3] xor b[3]) is (97 xor 100)          # 'a' xor 'd', no key needed

@@ -1,0 +1,13 @@
+// errors.tj - deliberately broken program to try the AI assistant:
+//   python -m minicomp examples/errors.tj --ai
+
+fn average(a: int, b: int) -> int {
+    let total = a + b;
+    return totl / 2;
+}
+
+let score: int = "ninety";
+let result = average(10);
+if result {
+    print("ok");
+}

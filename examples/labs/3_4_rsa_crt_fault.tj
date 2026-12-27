@@ -1,0 +1,94 @@
+# torjane 2
+# Lab 3.4 - Fault attack on RSA-CRT: one glitch, and the key is factored
+#
+#   python -m minicomp run  examples/labs/3_4_rsa_crt_fault.tj
+#   python -m minicomp test examples/labs/3_4_rsa_crt_fault.tj
+#
+# THE STORY
+#   RSA signing is about 4 times faster with the Chinese remainder theorem
+#   (CRT): compute the signature mod p and mod q separately, then combine.
+#   Boneh, DeMillo and Lipton ("Bellcore", 1997) noticed: if a fault - a
+#   voltage or clock glitch, a laser pulse, Rowhammer, or just a cosmic ray -
+#   corrupts ONLY the mod-q half, the wrong signature s' is still right mod p:
+#       s'^e = m  (mod p)   but not mod q    ->   gcd(s'^e - m, n) = p
+#   One faulty signature factors the key.  (Real cases: smart cards in the
+#   1990s-2000s; in 2015 Red Hat found TLS servers leaking RSA keys this way.)
+#
+# THE FIX
+#   Check the signature before releasing it: verify s^e = m (mod n), and
+#   output nothing if the check fails (Shamir's countermeasure and its
+#   successors).  OpenSSL, BoringSSL and most smart cards do this today.
+#   Also: deterministic padding helps the attacker here (they need m), so
+#   randomized RSA-PSS makes the simple version of this attack fail.
+
+# ---- the key -------------------------------------------------------------------
+function key_p() -> big
+    return 80934121466274582310392575440465586396378492152154208089948514411160624844393
+
+function key_q() -> big
+    return 84544088488979234877187208809411386337091925490183337981740386851287765298489
+
+# ---- signing with CRT --------------------------------------------------------
+# glitch = 0: a normal signature.  glitch != 0: the mod-q half is corrupted
+# (we simply add 'glitch' to it, like one flipped bit in a register).
+function sign_crt(m: big, glitch: big) -> big
+    p = key_p()
+    q = key_q()
+    if p == 0 or q == 0                         # guard every divisor (SEC001)
+        return 0
+    e: big = 65537
+    dp = invmod(e, p - 1)                       # d mod (p - 1)
+    dq = invmod(e, q - 1)                       # d mod (q - 1)
+    q_inv = invmod(q, p)
+    sp = powmod(m, dp, p)                       # the half mod p
+    sq = powmod(m, dq, q) + glitch              # the half mod q  <- the fault hits here
+    h = ((q_inv * (sp - sq)) % p + p) % p       # Garner's formula combines the halves
+    return sq + h * q
+
+# The fix: verify before releasing.  Returns 0 instead of a faulty signature.
+function sign_crt_checked(m: big, glitch: big) -> big
+    n = key_p() * key_q()
+    if n == 0
+        return 0
+    s = sign_crt(m, glitch)
+    if powmod(s, 65537, n) != m % n
+        return 0                                 # do NOT release it
+    return s
+
+# ---- the attack ------------------------------------------------------------
+# From the message and ONE faulty signature, find a prime factor of n.
+function bellcore(n: big, m: big, faulty: big) -> big
+    requires n > 0
+    t = powmod(faulty, 65537, n) - m
+    return gcd(((t % n) + n) % n, n)
+
+# ---- main -------------------------------------------------------------------
+n = key_p() * key_q()
+m: big = 0x48656c6c6f2c20626f6221                     # "Hello, bob!" (no padding)
+good = sign_crt(m, 0)
+print "normal signature verifies:  " + str(powmod(good, 65537, n) == m)
+bad = sign_crt(m, 1)
+print "glitched signature verifies: " + str(powmod(bad, 65537, n) == m)
+p = bellcore(n, m, bad)
+print "gcd(s'^e - m, n) = " + str(p)
+if p != 0 and p != 1 and p != n                       # 1 or n would mean "no luck"
+    print "  n is factored: p * q = n ? " + str(p * (n / p) == n)
+print "with the check: the device outputs " + str(sign_crt_checked(m, 1)) + " (nothing to attack)"
+
+# ---- tests ------------------------------------------------------------------
+test "a correct CRT signature equals the slow signature m^d mod n"
+    p = key_p()
+    q = key_q()
+    d = invmod(65537, (p - 1) * (q - 1))
+    expect sign_crt(123456789, 0) is powmod(123456789, d, p * q)
+
+test "any fault in the q half reveals p"
+    n = key_p() * key_q()
+    expect bellcore(n, 42, sign_crt(42, 1)) is key_p()
+    expect bellcore(n, 42, sign_crt(42, 987654321)) is key_p()
+
+test "a correct signature reveals nothing, and the checked signer hides faults"
+    n = key_p() * key_q()
+    expect bellcore(n, 42, sign_crt(42, 0)) is n
+    expect sign_crt_checked(42, 1) is 0
+    expect sign_crt_checked(42, 0) is sign_crt(42, 0)

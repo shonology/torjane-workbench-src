@@ -1,0 +1,115 @@
+# torjane 2
+# lib/ntt.tj - the number-theoretic transform of ML-KEM (Kyber).   use ntt
+#
+# Kyber's polynomials have 256 coefficients mod q = 3329 and live in the ring
+# Z_q[X] / (X^256 + 1).  Multiplying two of them directly takes 256 * 256
+# steps.  The NTT (a Fourier transform with numbers mod q) makes it ~ 256 * 8:
+#
+#     c = intt( ntt_basemul( ntt(a), ntt(b) ) )
+#
+# 17 is a 256-th root of unity mod 3329 (17^128 = -1).  As in FIPS 203, the
+# transform is "incomplete": 7 layers, leaving 128 small degree-1 pieces that
+# ntt_basemul multiplies.  This is the plain textbook version (no Montgomery
+# tricks), so it is easy to read; coefficients are 'mod 3329' numbers.
+
+# Reverse the 7 low bits of k: the order of the roots in FIPS 203.
+function bitrev7(k: int) -> int
+    r = 0
+    loop(i in 0 ..< 7)
+        r = r | (k.bit[i] << (6 - i))
+    return r
+
+# zeta_k = 17 ^ bitrev7(k)
+function ntt_zeta(k: int) -> mod 3329
+    g: mod 3329 = 17
+    return pow(g, bitrev7(k))
+
+# In place: a becomes its NTT (FIPS 203, Algorithm 9).
+function ntt(a: [mod 3329; 256])
+    k = 1
+    span = 128
+    loop(while span >= 2)
+        start = 0
+        loop(while start < 256)
+            zeta = ntt_zeta(k)
+            k = k + 1
+            loop(j in start ..< start + span)
+                t = zeta * a[j + span]
+                a[j + span] = a[j] - t
+                a[j] = a[j] + t
+            start = start + 2 * span
+        span = span / 2
+
+# In place: back from the NTT (FIPS 203, Algorithm 10), including the
+# final multiplication by 128^-1 = 3303.
+function intt(a: [mod 3329; 256])
+    k = 127
+    span = 2
+    loop(while span <= 128)
+        start = 0
+        loop(while start < 256)
+            zeta = ntt_zeta(k)
+            k = k - 1
+            loop(j in start ..< start + span)
+                t = a[j]
+                a[j] = t + a[j + span]
+                a[j + span] = zeta * (a[j + span] - t)
+            start = start + 2 * span
+        span = span * 2
+    f: mod 3329 = 3303
+    loop(i in 0 ..< 256)
+        a[i] = a[i] * f
+
+# Multiply two polynomials that are already in NTT form (FIPS 203, Alg. 11):
+# 128 products of degree-1 pieces modulo (X^2 - zeta).
+function ntt_basemul(a: [mod 3329; 256], b: [mod 3329; 256], c: [mod 3329; 256])
+    loop(i in 0 ..< 64)
+        z = ntt_zeta(64 + i)
+        loop(half in 0 ..< 2)
+            j = 4 * i + 2 * half
+            zz = ct_select(half is 0, z, 0 - z)     # the second piece uses -zeta
+            c[j] = a[j] * b[j] + a[j + 1] * b[j + 1] * zz
+            c[j + 1] = a[j] * b[j + 1] + a[j + 1] * b[j]
+
+# c = a * b in Z_q[X]/(X^256 + 1), the fast way.  a and b are not changed.
+function poly_mul_ntt(a: [mod 3329; 256], b: [mod 3329; 256], c: [mod 3329; 256])
+    fa = a
+    fb = b
+    ntt(fa)
+    ntt(fb)
+    ntt_basemul(fa, fb, c)
+    intt(c)
+
+# The same product the slow way (256 * 256 steps), to check the fast one.
+function poly_mul_school(a: [mod 3329; 256], b: [mod 3329; 256], c: [mod 3329; 256])
+    loop(k in 0 ..< 256)
+        c[k] = 0
+    loop(i in 0 ..< 256)
+        loop(j in 0 ..< 256)
+            if i + j < 256
+                c[i + j] = c[i + j] + a[i] * b[j]
+            else
+                c[i + j - 256] = c[i + j - 256] - a[i] * b[j]    # X^256 = -1
+
+test "17 is a 256-th root of unity mod 3329"
+    g: mod 3329 = 17
+    expect pow(g, 128) is 3328          # -1
+    expect pow(g, 256) is 1
+
+test "intt undoes ntt"
+    a = [0 as mod 3329; 256]
+    loop(i in 0 ..< 256)
+        a[i] = (i * 37 + 11) as mod 3329
+    b = a
+    ntt(b)
+    intt(b)
+    expect ct_equal(a, b)
+
+test "X^255 * X = -1"
+    a = [0 as mod 3329; 256]
+    b = [0 as mod 3329; 256]
+    c = [0 as mod 3329; 256]
+    a[255] = 1
+    b[1] = 1
+    poly_mul_ntt(a, b, c)
+    expect c[0] is 3328 and c[1] is 0

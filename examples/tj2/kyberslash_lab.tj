@@ -1,0 +1,79 @@
+# torjane 2: kyberslash_lab.tj - the 'secret' constant-time checker on a real attack.
+#
+# KyberSlash (2023): ML-KEM (Kyber) code turned each secret coefficient
+# into a message bit with a DIVISION by q = 3329.  On many CPUs a divide
+# takes a different number of cycles for different inputs, so timing the
+# decryption leaked the secret key.  The fix replaced the division with a
+# multiply and a shift that gives the same answer for every input.
+#
+#   python -m minicomp check examples/kyberslash_lab.tj   -> 3 warnings, all in the leaky versions
+#   python -m minicomp run   examples/kyberslash_lab.tj   -> both versions agree on all 3329 values
+
+# ---- Part 1: KyberSlash -------------------------------------------------
+
+# The original reference code:  t = (((coeff << 1) + q/2) / q) & 1
+function compress_leaky(secret coeff: u32) -> u32
+    q = 3329 as u32
+    return (((coeff << 1) + q / 2) / q) & 1        # SEC016: divides a secret
+
+
+# The fix that shipped:  t = (((coeff << 1) + 1665) * 80635) >> 28 & 1
+# 80635 / 2^28 is about 1 / 3329, and for 0 <= coeff < 3329 the result is
+# exactly the same as the division.  Multiply and shift are constant time.
+function compress_fixed(secret coeff: u32) -> u32
+    t = (coeff << 1) + 1665
+    return ((t * 80635) >> 28) & 1
+
+
+# ---- Part 2: password compare --------------------------------------------
+
+# Stops at the first wrong byte: the time tells an attacker how many
+# leading bytes of the guess were right.
+function equal_leaky(secret pw: bytes[8], guess: bytes[8]) -> bool
+    i = 0
+    loop(while i < 8)
+        if pw[i] != guess[i]                        # SEC014: branches on a secret
+            return false
+
+        i = i + 1
+
+    return true
+
+
+# Looks at every byte, every time, and decides once at the end.
+# The 'return' makes only the final yes/no public.
+function equal_fixed(secret pw: bytes[8], guess: bytes[8]) -> bool
+    diff = 0 as u8
+    i = 0
+    loop(while i < 8)
+        diff = diff | (pw[i] ^ guess[i])
+        i = i + 1
+
+    return diff == 0 as u8
+
+
+# ---- Part 3: table lookup ------------------------------------------------
+
+# Reading table[secret] loads a different cache line for different
+# secrets (the classic AES T-table cache attack).
+function lookup_leaky(table: bytes[4], secret x: int) -> u8
+    return table[x]                                 # SEC015: secret index
+
+
+# ---- main ------------------------------------------------------------------
+mismatches = 0
+c = 0
+loop(while c < 3329)
+    if compress_leaky(c as u32) != compress_fixed(c as u32)
+        mismatches = mismatches + 1
+
+    c = c + 1
+
+print("compress: leaky and fixed agree on " + str(3329 - mismatches) + " of 3329 values")
+
+stored = [104 as u8, 117 as u8, 110 as u8, 116 as u8, 101 as u8, 114 as u8, 50 as u8, 0 as u8]
+guess = [104 as u8, 117 as u8, 110 as u8, 116 as u8, 101 as u8, 114 as u8, 50 as u8, 0 as u8]
+print("password: leaky says " + str(equal_leaky(stored, guess)) +
+      ", fixed says " + str(equal_fixed(stored, guess)))
+table = [7 as u8, 8 as u8, 9 as u8, 10 as u8]
+print("lookup: table[2] = " + str(lookup_leaky(table, 2)))
