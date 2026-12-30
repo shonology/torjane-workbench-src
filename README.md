@@ -1,6 +1,6 @@
 # Torjane security workbench (MiniComp)
 
-A small language for learning cryptanalysis and secure coding, with a compiler and a workbench that check every program for security bugs. A Z3 prover finds the exact input that breaks a function, and a timing test measures secret-dependent leaks. A local AI agent explains the results, but it cannot change them. Written in Python for a Compiler Design course with a security focus.
+A small language for learning cryptanalysis and secure coding, with a compiler and a workbench that check every program for security bugs. A Z3 prover finds the exact input that breaks a function, and a timing test measures secret-dependent leaks. A local AI agent explains the results, but it cannot change them.
 
 ![The workbench on door_lock.tj: two unsafe functions, one safe, a fix waiting for approval](docs/workbench.png)
 
