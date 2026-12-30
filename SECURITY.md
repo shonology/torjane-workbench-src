@@ -72,5 +72,5 @@ Test keys in the repository are fake.
 
 ## Reporting a problem
 
-Until the project is public, tell the author directly. Once it is on GitHub,
+Contact Owner directly for any issues. Testing at your own risk,
 use a private security advisory, not a public issue.
